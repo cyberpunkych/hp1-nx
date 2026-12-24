@@ -1,0 +1,189 @@
+flipendo: --autolaunch, --logfile and --level command line flags; Play with no recognised game says why instead of starting without one
+
+diff --git a/SurrealEngine/GameApp.cpp b/SurrealEngine/GameApp.cpp
+index 3b059e5c..e54b58f8 100644
+--- a/SurrealEngine/GameApp.cpp
++++ b/SurrealEngine/GameApp.cpp
+@@ -6,44 +6,129 @@
+ #include "GameApp.h"
+ #include "GameFolder.h"
+ #include "Engine.h"
++#include "HP1.h"
+ #include "UI/WidgetResourceData.h"
+ #include "UI/ErrorWindow/ErrorWindow.h"
+ #include "UI/Launcher/LauncherWindow.h"
+ #include "Utils/File.h"
+ #include <stdexcept>
+ #include <iostream>
++#include <fstream>
++#include <surrealwidgets/switch_startup_log.h>
+ 
+ int GameApp::main(Array<std::string> args)
+ {
++	SwitchStartupOpen();
++	SwitchStartupInstallCrashHandlers();
++	SwitchStartupBegin("entry");
++	SwitchStartupOk("entry");
++
++	SwitchStartupBegin("PK3");
+ 	InitWidgetResources("dark");
++	SwitchStartupOk("PK3");
++
++	// headless-friendly dev mode. --autolaunch skips the launcher window and boots the
++	// first game found in the given folder; --logfile=<path> streams every log line to a file
++	// as it is written, so the log survives a hard crash.
++	bool autolaunch = false;
++	std::ofstream logfile;
+ 
+ 	try
+ 	{
+ 		CommandLine cmd(args);
+ 		commandline = &cmd;
+ 
++		SwitchStartupBegin("FS");
+ 		if (ErrorWindow::CheckCrashReporter())
++		{
++			SwitchStartupOk("FS");
+ 			return 0;
++		}
++		SwitchStartupOk("FS");
+ 
+ 		if (commandline->HasArg("-h", "--help"))
+ 		{
+-			std::cout << "SurrealEngine [--url=<mapname>] [--engineversion=X] [Path to game folder]\n";
++			std::cout << "SurrealEngine [--url=<mapname>] [--level=<mapname> [--slot=<n>]] [--engineversion=X] [--autolaunch] [--logfile=<path>] [--skip-splash] [--skip-intro] [--vanilla] [--mod=<id,...>] [--no-mod=<id,...>] [--list-mods] [Path to game folder]\n";
+ 			return 0;
+ 		}
+ 
+-		int selectedGameIndex = LauncherWindow::ExecModal();
++		// the Harry Potter extras (src/hp1/mods/), listed before any game is picked
++		if (commandline->HasArg("", "--list-mods"))
++		{
++			std::cout << HP1::ModsList();
++			return 0;
++		}
++
++		autolaunch = commandline->HasArg("", "--autolaunch");
++		std::string logfilename = commandline->GetArg("", "--logfile", "");
++		if (!logfilename.empty())
++		{
++			logfile.open(logfilename, std::ios::out | std::ios::trunc);
++			Logger::Get()->SetCallback([&](const LogMessageLine& line) {
++				logfile << "[" << line.Time << "] " << line.Source << (line.Source.empty() ? "" : ": ") << line.Text << std::endl;
++			});
++		}
++
++		// a folder given on the command line that isn't a recognised game says why
++		auto noGameFound = [](const std::string& prefix) {
++			std::string text = prefix + "no known game found.";
++			for (const std::string& problem : GameFolderSelection::Problems)
++				text += "\n" + problem;
++			return std::runtime_error(text);
++		};
++
++		int selectedGameIndex = -1;
++		if (autolaunch)
++		{
++			GameFolderSelection::UpdateList();
++			if (GameFolderSelection::Games.empty())
++				throw noGameFound("--autolaunch: ");
++			selectedGameIndex = 0;
++		}
++		else
++		{
++			GameFolderSelection::UpdateList();
++			if (GameFolderSelection::Games.empty() && !GameFolderSelection::Problems.empty())
++				throw noGameFound("");
++			SwitchStartupBegin("launcher");
++			selectedGameIndex = LauncherWindow::ExecModal();
++			SwitchStartupOk("launcher");
++		}
+ 		if (selectedGameIndex >= 0)
+ 		{
+ 			GameLaunchInfo info = GameFolderSelection::GetLaunchInfo(selectedGameIndex);
++			// Play with an empty list (no folder recognised) would start without a game folder
++			if (info.gameRootFolder.empty())
++			{
++				if (GameFolderSelection::Problems.empty())
++					throw std::runtime_error("no known game found.\nAdd the game's install folder (the one that contains System, Maps, Textures) on the Folders tab.");
++				throw noGameFound("");
++			}
++			// --level=<map>: start in that map like --url; the game adds the state a player arrives with (HP1)
++			std::string level = commandline->GetArg("", "--level", "");
++			if (!level.empty())
++				info.url = level;
+ 			Engine engine(info);
+ 			engine.Run();
+ 		}
+ 	}
+ 	catch (const std::exception& e)
+ 	{
++		SwitchStartupFail("exception", e.what());
++		// in autolaunch mode never block on a modal dialog; report and exit non-zero
++		if (autolaunch)
++		{
++			if (logfile.is_open())
++				logfile << "FATAL: " << e.what() << std::endl;
++			std::cerr << "FATAL: " << e.what() << std::endl;
++			DeinitWidgetResources();
++			return 1;
++		}
+ 		ErrorWindow::ExecModal(e.what(), Logger::Get()->GetLog());
+ 	}
+ 
+ 	DeinitWidgetResources();
++	SwitchStartupWatchdogStop();
++	SwitchStartupLog("OK exit");
+ 	return 0;
+ }
+diff --git a/SurrealEngine/LauncherSettings.cpp b/SurrealEngine/LauncherSettings.cpp
+index eb422f5d..90180ba6 100644
+--- a/SurrealEngine/LauncherSettings.cpp
++++ b/SurrealEngine/LauncherSettings.cpp
+@@ -3,10 +3,23 @@
+ #include "LauncherSettings.h"
+ #include "Utils/JsonValue.h"
+ #include "Utils/File.h"
++#include <surrealwidgets/switch_startup_log.h>
+ 
+ LauncherSettings& LauncherSettings::Get()
+ {
++	static bool logged = false;
++	if (!logged)
++	{
++		SwitchStartupBegin("settings");
++		logged = true;
++	}
+ 	static LauncherSettings settings;
++	static bool loaded = false;
++	if (!loaded)
++	{
++		SwitchStartupOk("settings");
++		loaded = true;
++	}
+ 	return settings;
+ }
+ 
+@@ -70,6 +83,16 @@ LauncherSettings::LauncherSettings()
+ 	catch (...)
+ 	{
+ 	}
++
++#if defined(FLIPENDO_SWITCH2)
++	if (Games.SearchList.empty())
++	{
++		Games.SearchList.push_back("sdmc:/switch/flipendo/games/HP");
++		if (Games.LastSelected < 0)
++			Games.LastSelected = 0;
++		Save();
++	}
++#endif
+ }
+ 
+ void LauncherSettings::Save()
+@@ -127,4 +150,5 @@ void LauncherSettings::Save()
+ 	const std::string filename = GetSettingsFilename();
+ 	Directory::create(fs::path(filename).parent_path().string());
+ 	File::write_all_text(filename, settings.to_json(true));
++	SwitchStartupLog("OK settings-save %s", filename.c_str());
+ }

@@ -1,0 +1,2304 @@
+flipendo: Nintendo Switch 2 CMake and widgets: skip X11, XInput, fontconfig, gio and ALSA; load UI fonts from files; Vulkan VI/NWindow backend
+
+diff --git a/SurrealEngine/UI/WidgetResourceData.cpp b/SurrealEngine/UI/WidgetResourceData.cpp
+index abb6260d..8a55b7d7 100644
+--- a/SurrealEngine/UI/WidgetResourceData.cpp
++++ b/SurrealEngine/UI/WidgetResourceData.cpp
+@@ -8,6 +8,7 @@
+ #include <string>
+ #include <surrealwidgets/core/theme.h>
+ #include <surrealwidgets/window/window.h>
++#include <surrealwidgets/switch_startup_log.h>
+ 
+ class ResourceLoaderPK3 : public ResourceLoader
+ {
+@@ -16,29 +17,46 @@ public:
+ 	{
+ 		const auto pk3PathStr = (fs::path{ OS::executable_path() } / "SurrealEngine.pk3").string();
+ 		mz_bool result = mz_zip_reader_init_file(&widgetResources, pk3PathStr.c_str(), 0);
+-#ifndef WIN32
++#if defined(__SWITCH__) || defined(__SWITCH2__) || defined(FLIPENDO_SWITCH2)
++		if (!result)
++			result = mz_zip_reader_init_file(&widgetResources, "SurrealEngine.pk3", 0);
++		if (!result)
++			result = mz_zip_reader_init_file(&widgetResources, "sdmc:/switch/flipendo/SurrealEngine.pk3", 0);
++		if (!result)
++			result = mz_zip_reader_init_file(&widgetResources, "romfs:/SurrealEngine.pk3", 0);
++#elif !defined(WIN32)
+ 		// On Linux, SurrealEngine.pk3 can additionally be put in some other folders given below.
+ 		if (!result)
+ 			result = mz_zip_reader_init_file(&widgetResources, "/usr/share/surrealengine/SurrealEngine.pk3", 0);
+ 		if (!result)
+ 		{
+ 			char* home = std::getenv("HOME");
+-			std::string directory = fs::path(home) / ".local/share/surrealengine";
+-			char* xdg_data_home = std::getenv("XDG_DATA_HOME");
+-			if (xdg_data_home != nullptr) {
+-				directory = fs::path(xdg_data_home) / "surrealengine";
++			if (home)
++			{
++				std::string directory = fs::path(home) / ".local/share/surrealengine";
++				char* xdg_data_home = std::getenv("XDG_DATA_HOME");
++				if (xdg_data_home != nullptr) {
++					directory = fs::path(xdg_data_home) / "surrealengine";
++				}
++				result = mz_zip_reader_init_file(&widgetResources, (fs::path(directory) / "SurrealEngine.pk3").c_str(), 0);
+ 			}
+-			result = mz_zip_reader_init_file(&widgetResources, (fs::path(directory) / "SurrealEngine.pk3").c_str(), 0);
+ 		}
+ 		if (!result)
+ 		{
+ 			char* home = std::getenv("HOME");
+-			const std::string directory = fs::path(home) / ".surrealengine";
+-			result = mz_zip_reader_init_file(&widgetResources, (fs::path(directory) / "SurrealEngine.pk3").c_str(), 0);
++			if (home)
++			{
++				const std::string directory = fs::path(home) / ".surrealengine";
++				result = mz_zip_reader_init_file(&widgetResources, (fs::path(directory) / "SurrealEngine.pk3").c_str(), 0);
++			}
+ 		}
+ #endif
+ 		if (!result)
++		{
++			SwitchStartupFail("PK3", "Could not open SurrealEngine.pk3");
+ 			Exception::Throw("Could not open SurrealEngine.pk3");
++		}
++		SwitchStartupLog("OK PK3 opened");
+ 	}
+ 
+ 	~ResourceLoaderPK3()
+@@ -50,9 +68,17 @@ public:
+ 	{
+ 		std::vector<SingleFontData> fonts;
+ 		fonts.resize(3);
+-		TryLoadWidgetFile("noto/notosans-regular.ttf", fonts[0].fontdata);
+-		TryLoadWidgetFile("noto/notosansarmenian-regular.ttf", fonts[1].fontdata);
+-		TryLoadWidgetFile("noto/notosansgeorgian-regular.ttf", fonts[2].fontdata);
++		SwitchStartupBegin("fonts");
++		if (!TryLoadWidgetFile("noto/notosans-regular.ttf", fonts[0].fontdata))
++			SwitchStartupFail("fonts", "missing noto/notosans-regular.ttf");
++		if (!TryLoadWidgetFile("noto/notosansarmenian-regular.ttf", fonts[1].fontdata))
++			SwitchStartupFail("fonts", "missing noto/notosansarmenian-regular.ttf");
++		if (!TryLoadWidgetFile("noto/notosansgeorgian-regular.ttf", fonts[2].fontdata))
++			SwitchStartupFail("fonts", "missing noto/notosansgeorgian-regular.ttf");
++		if (fonts[0].fontdata.empty())
++			SwitchStartupFail("fonts", "primary UI font empty");
++		else
++			SwitchStartupOk("fonts");
+ 		return fonts;
+ 	}
+ 
+@@ -60,7 +86,10 @@ public:
+ 	{
+ 		std::vector<uint8_t> buffer;
+ 		if (!TryLoadWidgetFile(filename, buffer))
++		{
++			SwitchStartupFail("resource", filename.c_str());
+ 			Exception::Throw("Could not load " + filename);
++		}
+ 		return buffer;
+ 	}
+ 
+
+diff --git a/SurrealGPU/include/surrealgpu/vulkan.h b/SurrealGPU/include/surrealgpu/vulkan.h
+index 03a15f90..6f62f5b8 100644
+--- a/SurrealGPU/include/surrealgpu/vulkan.h
++++ b/SurrealGPU/include/surrealgpu/vulkan.h
+@@ -18,6 +18,8 @@
+ #elif defined(__APPLE__)
+ 	#define VK_USE_PLATFORM_MACOS_MVK
+ 	#define VK_USE_PLATFORM_METAL_EXT
++#elif defined(__SWITCH__) || defined(__SWITCH2__) || defined(FLIPENDO_SWITCH2)
++	#define VK_USE_PLATFORM_VI_NN
+ #else
+ 	#define VK_USE_PLATFORM_XLIB_KHR
+ 	#define VK_USE_PLATFORM_WAYLAND_KHR
+
+diff --git a/SurrealWidgets/CMakeLists.txt b/SurrealWidgets/CMakeLists.txt
+index 03ecfe9f..d6f0e411 100644
+--- a/SurrealWidgets/CMakeLists.txt
++++ b/SurrealWidgets/CMakeLists.txt
+@@ -1,10 +1,17 @@
+ cmake_minimum_required(VERSION 3.11)
+ project(surrealwidgets)
+ 
++if(NINTENDO_SWITCH OR NINTENDO_SWITCH2 OR CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
++	set(SURREALWIDGETS_SWITCH2 TRUE)
++else()
++	set(SURREALWIDGETS_SWITCH2 FALSE)
++endif()
++
+ option(ENABLE_METAL "Enable Metal support for application rendering" ON)
+ option(ENABLE_OPENGL "Enable OpenGL support for application rendering" ON)
+ 
+-if(WIN32 OR APPLE)
++if(WIN32 OR APPLE OR SURREALWIDGETS_SWITCH2)
++	# Switch 2: SDL2 pulls EGL/OunceVK and dlopen; use the NWindow/VI backend.
+ 	option(ENABLE_SDL3 "Enable SDL3 backend. Optional on all platforms" OFF)
+ 	option(ENABLE_SDL2 "Enable SDL2 backend. Optional on all platforms" OFF)
+ else()
+@@ -12,7 +19,7 @@ else()
+ 	option(ENABLE_SDL2 "Enable SDL2 backend. Optional on all platforms" ON)
+ endif()
+ 
+-if (UNIX AND NOT APPLE)
++if (UNIX AND NOT APPLE AND NOT SURREALWIDGETS_SWITCH2)
+ 	include(FindPkgConfig)
+ 	if (NOT HAIKU)
+ 		pkg_check_modules(DBUS dbus-1)
+@@ -196,6 +203,17 @@ set(SURREALWIDGETS_UNIX_SOURCES
+ 	src/core/resourcedata_unix.cpp
+ )
+ 
++set(SURREALWIDGETS_SWITCH2_SOURCES
++	src/core/resourcedata_switch.cpp
++	src/window/switch/switch_display_backend.cpp
++	src/window/switch/switch_display_backend.h
++	src/window/switch/switch_display_window.cpp
++	src/window/switch/switch_display_window.h
++	src/window/switch/switch_bitmap_present.cpp
++	src/window/switch/switch_bitmap_present.h
++	src/window/switch/switch_startup_log.cpp
++)
++
+ set(SURREALWIDGETS_COCOA_SOURCES
+ 	src/core/resourcedata_mac.mm
+ )
+@@ -367,6 +385,12 @@ elseif(HAIKU)
+ 
+ 	set(SURREALWIDGETS_DEFINES -DUNIX -D_UNIX)
+ 	set(SURREALWIDGETS_LINK_OPTIONS -pthread)
++elseif(SURREALWIDGETS_SWITCH2)
++	# No X11, XInput, DBus, GIO, fontconfig, or desktop OpenGL requirement.
++	set(SURREALWIDGETS_SOURCES ${SURREALWIDGETS_SOURCES} ${SURREALWIDGETS_SWITCH2_SOURCES})
++	set(SURREALWIDGETS_LIBS)
++	set(SURREALWIDGETS_DEFINES -DUNIX -D_UNIX -DFLIPENDO_SWITCH2 -DUSE_SWITCH_NWINDOW)
++	set(SURREALWIDGETS_LINK_OPTIONS -pthread)
+ else()
+ 	set(SURREALWIDGETS_SOURCES ${SURREALWIDGETS_SOURCES} ${SURREALWIDGETS_UNIX_SOURCES})
+ 	set(SURREALWIDGETS_SOURCES ${SURREALWIDGETS_SOURCES} ${SURREALWIDGETS_X11_SOURCES})
+
+diff --git a/SurrealWidgets/include/surrealwidgets/switch_startup_log.h b/SurrealWidgets/include/surrealwidgets/switch_startup_log.h
+new file mode 100644
+index 00000000..b569bc0e
+--- /dev/null
++++ b/SurrealWidgets/include/surrealwidgets/switch_startup_log.h
+@@ -0,0 +1,51 @@
++#pragma once
++
++#if defined(FLIPENDO_SWITCH2)
++
++void SwitchStartupOpen();
++void SwitchStartupLog(const char* fmt, ...);
++void SwitchStartupBegin(const char* stage);
++void SwitchStartupOk(const char* stage);
++void SwitchStartupFail(const char* stage, const char* detail);
++void SwitchStartupFailVk(const char* stage, int vkResult);
++void SwitchStartupSetStage(const char* stage);
++void SwitchStartupArmPresentTrace();
++bool SwitchStartupPresentTrace();
++void SwitchStartupArmClickTrace();
++bool SwitchStartupClickTrace();
++void SwitchStartupDisarmClickTrace();
++void SwitchStartupWatchdogStart();
++void SwitchStartupWatchdogStop();
++void SwitchStartupInstallCrashHandlers();
++bool SwitchStartupDiagEnabled();
++void SwitchStartupSetSaveDrawTrace(bool enabled);
++bool SwitchStartupSaveDrawTrace();
++void SwitchPadSetInputState(float mouseSensitivity, bool spellLearning);
++float SwitchPadMouseSensitivity();
++bool SwitchPadSpellLearning();
++
++#else
++
++inline void SwitchStartupOpen() {}
++inline void SwitchStartupLog(const char*, ...) {}
++inline void SwitchStartupBegin(const char*) {}
++inline void SwitchStartupOk(const char*) {}
++inline void SwitchStartupFail(const char*, const char*) {}
++inline void SwitchStartupFailVk(const char*, int) {}
++inline void SwitchStartupSetStage(const char*) {}
++inline void SwitchStartupArmPresentTrace() {}
++inline bool SwitchStartupPresentTrace() { return false; }
++inline void SwitchStartupArmClickTrace() {}
++inline bool SwitchStartupClickTrace() { return false; }
++inline void SwitchStartupDisarmClickTrace() {}
++inline void SwitchStartupWatchdogStart() {}
++inline void SwitchStartupWatchdogStop() {}
++inline void SwitchStartupInstallCrashHandlers() {}
++inline bool SwitchStartupDiagEnabled() { return false; }
++inline void SwitchStartupSetSaveDrawTrace(bool) {}
++inline bool SwitchStartupSaveDrawTrace() { return false; }
++inline void SwitchPadSetInputState(float, bool) {}
++inline float SwitchPadMouseSensitivity() { return 3.0f; }
++inline bool SwitchPadSpellLearning() { return false; }
++
++#endif
+
+diff --git a/SurrealWidgets/include/surrealwidgets/window/window.h b/SurrealWidgets/include/surrealwidgets/window/window.h
+index 074f5025..611105c4 100644
+--- a/SurrealWidgets/include/surrealwidgets/window/window.h
++++ b/SurrealWidgets/include/surrealwidgets/window/window.h
+@@ -395,6 +395,7 @@ public:
+ 	static std::unique_ptr<DisplayBackend> TryCreateX11();
+ 	static std::unique_ptr<DisplayBackend> TryCreateWayland();
+ 	static std::unique_ptr<DisplayBackend> TryCreateCocoa();
++	static std::unique_ptr<DisplayBackend> TryCreateSwitch();
+ 
+ 	static std::unique_ptr<DisplayBackend> TryCreateBackend();
+ 
+
+diff --git a/SurrealWidgets/src/core/resourcedata_switch.cpp b/SurrealWidgets/src/core/resourcedata_switch.cpp
+new file mode 100644
+index 00000000..1928b5f5
+--- /dev/null
++++ b/SurrealWidgets/src/core/resourcedata_switch.cpp
+@@ -0,0 +1,110 @@
++#include "surrealwidgets/core/resourcedata.h"
++#include <fstream>
++#include <stdexcept>
++#include <vector>
++#include <string>
++
++static std::vector<uint8_t> ReadAllBytes(const std::string& filename)
++{
++	std::ifstream file(filename, std::ios::binary | std::ios::ate);
++	if (!file)
++		throw std::runtime_error("Could not open: " + filename);
++
++	std::streamsize size = file.tellg();
++	file.seekg(0, std::ios::beg);
++
++	std::vector<uint8_t> buffer((size_t)size);
++	if (!file.read(reinterpret_cast<char*>(buffer.data()), size))
++		throw std::runtime_error("Could not read: " + filename);
++
++	return buffer;
++}
++
++static std::vector<SingleFontData> LoadFirstFont(const char* const* paths)
++{
++	for (int i = 0; paths[i]; i++)
++	{
++		try
++		{
++			SingleFontData fontdata;
++			fontdata.fontdata = ReadAllBytes(paths[i]);
++			return { std::move(fontdata) };
++		}
++		catch (const std::exception&)
++		{
++		}
++	}
++	throw std::runtime_error("Could not find a Switch UI font (bundle a TTF next to the NRO or in romfs:/fonts)");
++}
++
++std::vector<SingleFontData> ResourceData::LoadSystemFont()
++{
++	static const char* paths[] = {
++		"romfs:/fonts/DejaVuSans.ttf",
++		"sdmc:/switch/flipendo/fonts/DejaVuSans.ttf",
++		"fonts/DejaVuSans.ttf",
++		"DejaVuSans.ttf",
++		nullptr
++	};
++	return LoadFirstFont(paths);
++}
++
++std::vector<SingleFontData> ResourceData::LoadMonospaceSystemFont()
++{
++	static const char* paths[] = {
++		"romfs:/fonts/DejaVuSansMono.ttf",
++		"sdmc:/switch/flipendo/fonts/DejaVuSansMono.ttf",
++		"fonts/DejaVuSansMono.ttf",
++		"DejaVuSansMono.ttf",
++		"romfs:/fonts/DejaVuSans.ttf",
++		"DejaVuSans.ttf",
++		nullptr
++	};
++	return LoadFirstFont(paths);
++}
++
++double ResourceData::GetSystemFontSize()
++{
++	return 11.0;
++}
++
++class ResourceLoaderSwitch : public ResourceLoader
++{
++public:
++	std::vector<SingleFontData> LoadFont(const std::string& name) override
++	{
++		if (name == "system")
++			return ResourceData::LoadSystemFont();
++		else if (name == "monospace")
++			return ResourceData::LoadMonospaceSystemFont();
++		else
++			return { SingleFontData{ReadAllBytes(name + ".ttf"), ""} };
++	}
++
++	std::vector<uint8_t> ReadAllBytes(const std::string& filename) override
++	{
++		return ::ReadAllBytes(filename);
++	}
++};
++
++struct ResourceDefaultLoader
++{
++	ResourceDefaultLoader() { loader = std::make_unique<ResourceLoaderSwitch>(); }
++	std::unique_ptr<ResourceLoader> loader;
++};
++
++static std::unique_ptr<ResourceLoader>& GetLoader()
++{
++	static ResourceDefaultLoader loader;
++	return loader.loader;
++}
++
++ResourceLoader* ResourceLoader::Get()
++{
++	return GetLoader().get();
++}
++
++void ResourceLoader::Set(std::unique_ptr<ResourceLoader> instance)
++{
++	GetLoader() = std::move(instance);
++}
+
+diff --git a/SurrealWidgets/src/window/switch/switch_bitmap_present.cpp b/SurrealWidgets/src/window/switch/switch_bitmap_present.cpp
+new file mode 100644
+index 00000000..8abe4dcd
+--- /dev/null
++++ b/SurrealWidgets/src/window/switch/switch_bitmap_present.cpp
+@@ -0,0 +1,722 @@
++#include "switch_bitmap_present.h"
++#include "surrealwidgets/switch_startup_log.h"
++
++#include <switch.h>
++
++#define VK_USE_PLATFORM_VI_NN
++#include <vulkan/vulkan.h>
++#include <vulkan/vulkan_vi.h>
++
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++#include <ctime>
++#include <vector>
++
++namespace
++{
++	VkInstance AsInstance(void* p) { return reinterpret_cast<VkInstance>(p); }
++	VkSurfaceKHR AsSurface(void* p) { return reinterpret_cast<VkSurfaceKHR>(p); }
++	VkPhysicalDevice AsPhysical(void* p) { return reinterpret_cast<VkPhysicalDevice>(p); }
++	VkDevice AsDevice(void* p) { return reinterpret_cast<VkDevice>(p); }
++	VkQueue AsQueue(void* p) { return reinterpret_cast<VkQueue>(p); }
++	VkSwapchainKHR AsSwapchain(void* p) { return reinterpret_cast<VkSwapchainKHR>(p); }
++	VkCommandPool AsPool(void* p) { return reinterpret_cast<VkCommandPool>(p); }
++	VkCommandBuffer AsCmd(void* p) { return reinterpret_cast<VkCommandBuffer>(p); }
++	VkSemaphore AsSem(void* p) { return reinterpret_cast<VkSemaphore>(p); }
++	VkFence AsFence(void* p) { return reinterpret_cast<VkFence>(p); }
++	VkBuffer AsBuffer(void* p) { return reinterpret_cast<VkBuffer>(p); }
++	VkDeviceMemory AsMemory(void* p) { return reinterpret_cast<VkDeviceMemory>(p); }
++	VkImage AsImage(void* p) { return reinterpret_cast<VkImage>(p); }
++
++	void Store(void*& slot, VkInstance v) { slot = reinterpret_cast<void*>(v); }
++	void Store(void*& slot, VkSurfaceKHR v) { slot = reinterpret_cast<void*>(v); }
++	void Store(void*& slot, VkPhysicalDevice v) { slot = reinterpret_cast<void*>(v); }
++	void Store(void*& slot, VkDevice v) { slot = reinterpret_cast<void*>(v); }
++	void Store(void*& slot, VkQueue v) { slot = reinterpret_cast<void*>(v); }
++	void Store(void*& slot, VkSwapchainKHR v) { slot = reinterpret_cast<void*>(v); }
++	void Store(void*& slot, VkCommandPool v) { slot = reinterpret_cast<void*>(v); }
++	void Store(void*& slot, VkCommandBuffer v) { slot = reinterpret_cast<void*>(v); }
++	void Store(void*& slot, VkSemaphore v) { slot = reinterpret_cast<void*>(v); }
++	void Store(void*& slot, VkFence v) { slot = reinterpret_cast<void*>(v); }
++	void Store(void*& slot, VkBuffer v) { slot = reinterpret_cast<void*>(v); }
++	void Store(void*& slot, VkDeviceMemory v) { slot = reinterpret_cast<void*>(v); }
++}
++
++SwitchBitmapPresenter::SwitchBitmapPresenter() = default;
++
++SwitchBitmapPresenter::~SwitchBitmapPresenter()
++{
++	Shutdown();
++}
++
++void SwitchBitmapPresenter::Shutdown()
++{
++	if (Device)
++	{
++		vkDeviceWaitIdle(AsDevice(Device));
++		if (StagingMapped && StagingMemory)
++			vkUnmapMemory(AsDevice(Device), AsMemory(StagingMemory));
++		StagingMapped = nullptr;
++		if (StagingBuffer)
++			vkDestroyBuffer(AsDevice(Device), AsBuffer(StagingBuffer), nullptr);
++		if (StagingMemory)
++			vkFreeMemory(AsDevice(Device), AsMemory(StagingMemory), nullptr);
++		if (RenderFence)
++			vkDestroyFence(AsDevice(Device), AsFence(RenderFence), nullptr);
++		if (AcquireSemaphore)
++			vkDestroySemaphore(AsDevice(Device), AsSem(AcquireSemaphore), nullptr);
++		if (CommandPool)
++			vkDestroyCommandPool(AsDevice(Device), AsPool(CommandPool), nullptr);
++		if (Swapchain)
++			vkDestroySwapchainKHR(AsDevice(Device), AsSwapchain(Swapchain), nullptr);
++		vkDestroyDevice(AsDevice(Device), nullptr);
++	}
++	if (Instance && Surface)
++		vkDestroySurfaceKHR(AsInstance(Instance), AsSurface(Surface), nullptr);
++	if (Instance)
++		vkDestroyInstance(AsInstance(Instance), nullptr);
++
++	Instance = Surface = PhysicalDevice = Device = Queue = Swapchain = nullptr;
++	CommandPool = CommandBuffer = AcquireSemaphore = RenderFence = nullptr;
++	StagingBuffer = StagingMemory = StagingMapped = nullptr;
++	Ready = false;
++	ImageCount = 0;
++	StagingWidth = StagingHeight = 0;
++	StagingSize = 0;
++}
++
++uint32_t SwitchBitmapPresenter::FindMemoryType(uint32_t typeBits, uint32_t flags) const
++{
++	VkPhysicalDeviceMemoryProperties props{};
++	vkGetPhysicalDeviceMemoryProperties(AsPhysical(PhysicalDevice), &props);
++	for (uint32_t i = 0; i < props.memoryTypeCount; i++)
++	{
++		if ((typeBits & (1u << i)) && (props.memoryTypes[i].propertyFlags & flags) == flags)
++			return i;
++	}
++	return UINT32_MAX;
++}
++
++bool SwitchBitmapPresenter::Init()
++{
++	if (Ready)
++		return true;
++	if (Failed)
++		return false;
++
++	const char* instanceExts[] = {
++		VK_KHR_SURFACE_EXTENSION_NAME,
++		VK_NN_VI_SURFACE_EXTENSION_NAME
++	};
++	VkApplicationInfo app{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
++	app.pApplicationName = "Flipendo";
++	app.apiVersion = VK_API_VERSION_1_0;
++	VkInstanceCreateInfo instanceInfo{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
++	instanceInfo.pApplicationInfo = &app;
++	instanceInfo.enabledExtensionCount = 2;
++	instanceInfo.ppEnabledExtensionNames = instanceExts;
++
++	SwitchStartupBegin("instance");
++	VkInstance instance = VK_NULL_HANDLE;
++	VkResult result = vkCreateInstance(&instanceInfo, nullptr, &instance);
++	if (result != VK_SUCCESS)
++	{
++		SwitchStartupFailVk("instance", (int)result);
++		Failed = true;
++		return false;
++	}
++	Store(Instance, instance);
++	SwitchStartupOk("instance");
++
++	VkViSurfaceCreateInfoNN surfaceInfo{ VK_STRUCTURE_TYPE_VI_SURFACE_CREATE_INFO_NN };
++	surfaceInfo.window = nwindowGetDefault();
++	VkSurfaceKHR surface = VK_NULL_HANDLE;
++	SwitchStartupBegin("surface");
++	result = vkCreateViSurfaceNN(instance, &surfaceInfo, nullptr, &surface);
++	if (result != VK_SUCCESS)
++	{
++		SwitchStartupFailVk("surface", (int)result);
++		Failed = true;
++		Shutdown();
++		return false;
++	}
++	Store(Surface, surface);
++	SwitchStartupOk("surface");
++
++	SwitchStartupBegin("phys device");
++	uint32_t gpuCount = 0;
++	vkEnumeratePhysicalDevices(instance, &gpuCount, nullptr);
++	if (gpuCount == 0)
++	{
++		SwitchStartupFail("phys device", "no Vulkan physical devices");
++		Failed = true;
++		Shutdown();
++		return false;
++	}
++	std::vector<VkPhysicalDevice> gpus(gpuCount);
++	vkEnumeratePhysicalDevices(instance, &gpuCount, gpus.data());
++	Store(PhysicalDevice, gpus[0]);
++	SwitchStartupOk("phys device");
++
++	uint32_t familyCount = 0;
++	vkGetPhysicalDeviceQueueFamilyProperties(gpus[0], &familyCount, nullptr);
++	std::vector<VkQueueFamilyProperties> families(familyCount);
++	vkGetPhysicalDeviceQueueFamilyProperties(gpus[0], &familyCount, families.data());
++	bool foundQueue = false;
++	for (uint32_t i = 0; i < familyCount; i++)
++	{
++		VkBool32 present = VK_FALSE;
++		vkGetPhysicalDeviceSurfaceSupportKHR(gpus[0], i, surface, &present);
++		if ((families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && present)
++		{
++			QueueFamily = i;
++			foundQueue = true;
++			break;
++		}
++	}
++	if (!foundQueue)
++	{
++		SwitchStartupFail("logical device", "no graphics+present queue");
++		Failed = true;
++		Shutdown();
++		return false;
++	}
++
++	float priority = 1.0f;
++	VkDeviceQueueCreateInfo queueInfo{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
++	queueInfo.queueFamilyIndex = QueueFamily;
++	queueInfo.queueCount = 1;
++	queueInfo.pQueuePriorities = &priority;
++	const char* deviceExts[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
++	VkDeviceCreateInfo deviceInfo{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
++	deviceInfo.queueCreateInfoCount = 1;
++	deviceInfo.pQueueCreateInfos = &queueInfo;
++	deviceInfo.enabledExtensionCount = 1;
++	deviceInfo.ppEnabledExtensionNames = deviceExts;
++	SwitchStartupBegin("logical device");
++	VkDevice device = VK_NULL_HANDLE;
++	result = vkCreateDevice(gpus[0], &deviceInfo, nullptr, &device);
++	if (result != VK_SUCCESS)
++	{
++		SwitchStartupFailVk("logical device", (int)result);
++		Failed = true;
++		Shutdown();
++		return false;
++	}
++	Store(Device, device);
++	VkQueue queue = VK_NULL_HANDLE;
++	vkGetDeviceQueue(device, QueueFamily, 0, &queue);
++	Store(Queue, queue);
++	SwitchStartupOk("logical device");
++
++	VkCommandPoolCreateInfo poolInfo{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
++	poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
++	poolInfo.queueFamilyIndex = QueueFamily;
++	VkCommandPool pool = VK_NULL_HANDLE;
++	result = vkCreateCommandPool(device, &poolInfo, nullptr, &pool);
++	if (result != VK_SUCCESS)
++	{
++		SwitchStartupFailVk("command pool", (int)result);
++		Failed = true;
++		Shutdown();
++		return false;
++	}
++	Store(CommandPool, pool);
++
++	VkCommandBufferAllocateInfo cmdInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
++	cmdInfo.commandPool = pool;
++	cmdInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++	cmdInfo.commandBufferCount = 1;
++	VkCommandBuffer cmd = VK_NULL_HANDLE;
++	result = vkAllocateCommandBuffers(device, &cmdInfo, &cmd);
++	if (result != VK_SUCCESS)
++	{
++		SwitchStartupFailVk("command buffer", (int)result);
++		Failed = true;
++		Shutdown();
++		return false;
++	}
++	Store(CommandBuffer, cmd);
++
++	VkSemaphoreCreateInfo semInfo{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
++	VkSemaphore sem = VK_NULL_HANDLE;
++	vkCreateSemaphore(device, &semInfo, nullptr, &sem);
++	Store(AcquireSemaphore, sem);
++	VkFenceCreateInfo fenceInfo{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
++	fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
++	VkFence fence = VK_NULL_HANDLE;
++	vkCreateFence(device, &fenceInfo, nullptr, &fence);
++	Store(RenderFence, fence);
++
++	SwitchStartupBegin("swapchain");
++	if (!CreateSwapchain())
++	{
++		Failed = true;
++		Shutdown();
++		return false;
++	}
++	SwitchStartupOk("swapchain");
++
++	Ready = true;
++	SwitchStartupLog("OK UI presenter %ux%u format=%u", ExtentWidth, ExtentHeight, SwapFormat);
++	return true;
++}
++
++bool SwitchBitmapPresenter::CreateSwapchain()
++{
++	VkSurfaceCapabilitiesKHR caps{};
++	VkResult result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(AsPhysical(PhysicalDevice), AsSurface(Surface), &caps);
++	if (result != VK_SUCCESS)
++	{
++		SwitchStartupFailVk("swapchain", (int)result);
++		return false;
++	}
++	if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
++	{
++		SwitchStartupFail("swapchain", "images lack TRANSFER_DST");
++		return false;
++	}
++
++	uint32_t formatCount = 0;
++	vkGetPhysicalDeviceSurfaceFormatsKHR(AsPhysical(PhysicalDevice), AsSurface(Surface), &formatCount, nullptr);
++	std::vector<VkSurfaceFormatKHR> formats(formatCount);
++	if (formatCount)
++		vkGetPhysicalDeviceSurfaceFormatsKHR(AsPhysical(PhysicalDevice), AsSurface(Surface), &formatCount, formats.data());
++	if (formats.empty())
++	{
++		SwitchStartupFail("swapchain", "no surface formats");
++		return false;
++	}
++	VkSurfaceFormatKHR chosen = formats[0];
++	for (const auto& format : formats)
++	{
++		if (format.format == VK_FORMAT_B8G8R8A8_UNORM || format.format == VK_FORMAT_R8G8B8A8_UNORM)
++		{
++			chosen = format;
++			break;
++		}
++	}
++
++	VkExtent2D extent = caps.currentExtent;
++	if (extent.width == UINT32_MAX)
++	{
++		extent.width = 1280;
++		extent.height = 720;
++	}
++	if (extent.width == 0 || extent.height == 0)
++	{
++		SwitchStartupFail("swapchain", "surface extent is 0");
++		return false;
++	}
++
++	uint32_t imageCount = caps.minImageCount + 1;
++	if (caps.maxImageCount > 0 && imageCount > caps.maxImageCount)
++		imageCount = caps.maxImageCount;
++	if (imageCount > MaxImages)
++		imageCount = MaxImages;
++
++	VkSwapchainCreateInfoKHR info{ VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
++	info.surface = AsSurface(Surface);
++	info.minImageCount = imageCount;
++	info.imageFormat = chosen.format;
++	info.imageColorSpace = chosen.colorSpace;
++	info.imageExtent = extent;
++	info.imageArrayLayers = 1;
++	info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++	info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
++	info.preTransform = caps.currentTransform;
++	info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
++	info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
++	info.clipped = VK_TRUE;
++	info.oldSwapchain = AsSwapchain(Swapchain);
++
++	VkSwapchainKHR swapchain = VK_NULL_HANDLE;
++	result = vkCreateSwapchainKHR(AsDevice(Device), &info, nullptr, &swapchain);
++	if (info.oldSwapchain)
++		vkDestroySwapchainKHR(AsDevice(Device), info.oldSwapchain, nullptr);
++	Swapchain = nullptr;
++	if (result != VK_SUCCESS)
++	{
++		SwitchStartupFailVk("swapchain", (int)result);
++		return false;
++	}
++	Store(Swapchain, swapchain);
++	SwapFormat = chosen.format;
++	ExtentWidth = extent.width;
++	ExtentHeight = extent.height;
++
++	ImageCount = MaxImages;
++	VkImage images[MaxImages]{};
++	result = vkGetSwapchainImagesKHR(AsDevice(Device), swapchain, &ImageCount, images);
++	if (result != VK_SUCCESS && result != VK_INCOMPLETE)
++	{
++		SwitchStartupFailVk("swapchain images", (int)result);
++		return false;
++	}
++	for (uint32_t i = 0; i < ImageCount; i++)
++		SwapImages[i] = reinterpret_cast<void*>(images[i]);
++	return true;
++}
++
++bool SwitchBitmapPresenter::EnsureStaging(uint32_t width, uint32_t height)
++{
++	VkDeviceSize size = (VkDeviceSize)width * height * 4;
++	if (StagingBuffer && StagingWidth == width && StagingHeight == height && StagingSize == size)
++		return true;
++
++	if (Device)
++		vkDeviceWaitIdle(AsDevice(Device));
++	if (StagingMapped && StagingMemory)
++		vkUnmapMemory(AsDevice(Device), AsMemory(StagingMemory));
++	StagingMapped = nullptr;
++	if (StagingBuffer)
++		vkDestroyBuffer(AsDevice(Device), AsBuffer(StagingBuffer), nullptr);
++	if (StagingMemory)
++		vkFreeMemory(AsDevice(Device), AsMemory(StagingMemory), nullptr);
++	StagingBuffer = StagingMemory = nullptr;
++
++	VkBufferCreateInfo bufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
++	bufferInfo.size = size;
++	bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++	bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++	VkBuffer buffer = VK_NULL_HANDLE;
++	if (vkCreateBuffer(AsDevice(Device), &bufferInfo, nullptr, &buffer) != VK_SUCCESS)
++		return false;
++	Store(StagingBuffer, buffer);
++
++	VkMemoryRequirements req{};
++	vkGetBufferMemoryRequirements(AsDevice(Device), buffer, &req);
++	uint32_t memoryType = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++	if (memoryType == UINT32_MAX)
++		memoryType = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
++	if (memoryType == UINT32_MAX)
++	{
++		SwitchStartupFail("staging", "no host-visible memory");
++		return false;
++	}
++	VkMemoryAllocateInfo alloc{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
++	alloc.allocationSize = req.size;
++	alloc.memoryTypeIndex = memoryType;
++	VkDeviceMemory memory = VK_NULL_HANDLE;
++	if (vkAllocateMemory(AsDevice(Device), &alloc, nullptr, &memory) != VK_SUCCESS)
++		return false;
++	Store(StagingMemory, memory);
++	vkBindBufferMemory(AsDevice(Device), buffer, memory, 0);
++	if (vkMapMemory(AsDevice(Device), memory, 0, size, 0, &StagingMapped) != VK_SUCCESS)
++		return false;
++
++	StagingWidth = width;
++	StagingHeight = height;
++	StagingSize = size;
++	return true;
++}
++
++namespace
++{
++	bool g_CopyrightSplashDismissed = false;
++
++	uint64_t NowNs()
++	{
++		timespec ts{};
++		clock_gettime(CLOCK_MONOTONIC, &ts);
++		return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++	}
++
++	uint16_t ReadU16(const uint8_t* p)
++	{
++		return (uint16_t)(p[0] | (p[1] << 8));
++	}
++
++	uint32_t ReadU32(const uint8_t* p)
++	{
++		return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++	}
++
++	int32_t ReadI32(const uint8_t* p)
++	{
++		return (int32_t)ReadU32(p);
++	}
++}
++
++void SwitchBitmapPresenter::LoadCopyrightSplash()
++{
++	if (SplashLoadTried)
++		return;
++	SplashLoadTried = true;
++
++	FILE* file = fopen("romfs:/copyright-splash.bmp", "rb");
++	if (!file)
++	{
++		SwitchStartupLog("copyright splash missing");
++		return;
++	}
++	fseek(file, 0, SEEK_END);
++	long size = ftell(file);
++	fseek(file, 0, SEEK_SET);
++	if (size < 54)
++	{
++		fclose(file);
++		SwitchStartupLog("copyright splash truncated");
++		return;
++	}
++	std::vector<uint8_t> bytes((size_t)size);
++	if (fread(bytes.data(), 1, bytes.size(), file) != bytes.size())
++	{
++		fclose(file);
++		SwitchStartupLog("copyright splash read failed");
++		return;
++	}
++	fclose(file);
++
++	if (bytes[0] != 'B' || bytes[1] != 'M')
++	{
++		SwitchStartupLog("copyright splash is not a BMP");
++		return;
++	}
++	uint32_t pixelOffset = ReadU32(bytes.data() + 10);
++	int32_t width = ReadI32(bytes.data() + 18);
++	int32_t height = ReadI32(bytes.data() + 22);
++	uint16_t planes = ReadU16(bytes.data() + 26);
++	uint16_t bpp = ReadU16(bytes.data() + 28);
++	uint32_t compression = ReadU32(bytes.data() + 30);
++	if (planes != 1 || compression != 0 || width <= 0 || height == 0 || (bpp != 24 && bpp != 32))
++	{
++		SwitchStartupLog("copyright splash BMP format unsupported");
++		return;
++	}
++	bool topDown = height < 0;
++	if (topDown)
++		height = -height;
++	int srcStride = ((width * (bpp / 8) + 3) / 4) * 4;
++	if (pixelOffset + (uint32_t)srcStride * (uint32_t)height > bytes.size())
++	{
++		SwitchStartupLog("copyright splash BMP pixels truncated");
++		return;
++	}
++
++	SplashWidth = width;
++	SplashHeight = height;
++	SplashPixels.resize((size_t)width * (size_t)height);
++	for (int y = 0; y < height; y++)
++	{
++		int srcY = topDown ? y : (height - 1 - y);
++		const uint8_t* row = bytes.data() + pixelOffset + (size_t)srcY * (size_t)srcStride;
++		for (int x = 0; x < width; x++)
++		{
++			const uint8_t* p = row + x * (bpp / 8);
++			uint32_t b = p[0];
++			uint32_t g = p[1];
++			uint32_t r = p[2];
++			SplashPixels[(size_t)y * (size_t)width + (size_t)x] = b | (g << 8) | (r << 16) | 0xff000000u;
++		}
++	}
++	SwitchStartupLog("OK copyright splash loaded %dx%d", SplashWidth, SplashHeight);
++}
++
++bool SwitchBitmapPresenter::CopyrightSplashVisible()
++{
++	LoadCopyrightSplash();
++	if (SplashPixels.empty() || g_CopyrightSplashDismissed)
++		return false;
++	if (SplashStartNs == 0)
++		SplashStartNs = NowNs();
++	return true;
++}
++
++bool SwitchBitmapPresenter::CopyrightSplashWaiting()
++{
++	return CopyrightSplashVisible();
++}
++
++void SwitchBitmapPresenter::DismissCopyrightSplash()
++{
++	if (g_CopyrightSplashDismissed)
++		return;
++	g_CopyrightSplashDismissed = true;
++	SwitchStartupLog("OK copyright splash continue");
++}
++
++void SwitchBitmapPresenter::DrawCopyrightSplash()
++{
++	uint32_t* dest = static_cast<uint32_t*>(StagingMapped);
++	const bool swapRB = SwapFormat == VK_FORMAT_R8G8B8A8_UNORM || SwapFormat == VK_FORMAT_R8G8B8A8_SRGB;
++	for (uint32_t y = 0; y < ExtentHeight; y++)
++	{
++		int srcY = SplashHeight > 0 ? (int)((uint64_t)y * (uint32_t)SplashHeight / ExtentHeight) : 0;
++		if (srcY >= SplashHeight) srcY = SplashHeight - 1;
++		for (uint32_t x = 0; x < ExtentWidth; x++)
++		{
++			int srcX = SplashWidth > 0 ? (int)((uint64_t)x * (uint32_t)SplashWidth / ExtentWidth) : 0;
++			if (srcX >= SplashWidth) srcX = SplashWidth - 1;
++			uint32_t pixel = SplashPixels[(size_t)srcY * (size_t)SplashWidth + (size_t)srcX];
++			if (swapRB)
++			{
++				uint32_t b = pixel & 0xff;
++				uint32_t g = (pixel >> 8) & 0xff;
++				uint32_t r = (pixel >> 16) & 0xff;
++				uint32_t a = (pixel >> 24) & 0xff;
++				pixel = r | (g << 8) | (b << 16) | (a << 24);
++			}
++			dest[y * ExtentWidth + x] = pixel;
++		}
++	}
++}
++
++void SwitchBitmapPresenter::CopyBitmap(int width, int height, const uint32_t* pixels)
++{
++	uint32_t* dest = static_cast<uint32_t*>(StagingMapped);
++	const bool swapRB = SwapFormat == VK_FORMAT_R8G8B8A8_UNORM || SwapFormat == VK_FORMAT_R8G8B8A8_SRGB;
++	for (uint32_t y = 0; y < ExtentHeight; y++)
++	{
++		int srcY = height > 0 ? (int)((uint64_t)y * (uint32_t)height / ExtentHeight) : 0;
++		if (srcY >= height) srcY = height - 1;
++		for (uint32_t x = 0; x < ExtentWidth; x++)
++		{
++			int srcX = width > 0 ? (int)((uint64_t)x * (uint32_t)width / ExtentWidth) : 0;
++			if (srcX >= width) srcX = width - 1;
++			uint32_t pixel = pixels[srcY * width + srcX];
++			if (swapRB)
++			{
++				uint32_t b = pixel & 0xff;
++				uint32_t g = (pixel >> 8) & 0xff;
++				uint32_t r = (pixel >> 16) & 0xff;
++				uint32_t a = (pixel >> 24) & 0xff;
++				pixel = r | (g << 8) | (b << 16) | (a << 24);
++			}
++			dest[y * ExtentWidth + x] = pixel;
++		}
++	}
++}
++
++void SwitchBitmapPresenter::Present(int width, int height, const uint32_t* pixels)
++{
++	if (!pixels || width <= 0 || height <= 0)
++		return;
++	if (!Init())
++		return;
++	if (!EnsureStaging(ExtentWidth, ExtentHeight))
++	{
++		SwitchStartupFail("staging", "buffer failed");
++		return;
++	}
++
++	VkFence fence = AsFence(RenderFence);
++	VkResult waitResult = vkWaitForFences(AsDevice(Device), 1, &fence, VK_TRUE, 2'000'000'000ull);
++	if (waitResult != VK_SUCCESS)
++	{
++		SwitchStartupFailVk("fence", (int)waitResult);
++		return;
++	}
++	vkResetFences(AsDevice(Device), 1, &fence);
++
++	uint32_t imageIndex = 0;
++	VkSemaphore acquire = AsSem(AcquireSemaphore);
++	if (!LoggedFirstPresent)
++		SwitchStartupBegin("first acquire");
++	VkResult result = vkAcquireNextImageKHR(AsDevice(Device), AsSwapchain(Swapchain), 2'000'000'000ull, acquire, VK_NULL_HANDLE, &imageIndex);
++	if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR)
++	{
++		if (!CreateSwapchain())
++			return;
++		result = vkAcquireNextImageKHR(AsDevice(Device), AsSwapchain(Swapchain), 2'000'000'000ull, acquire, VK_NULL_HANDLE, &imageIndex);
++	}
++	if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
++	{
++		SwitchStartupFailVk("first acquire", (int)result);
++		return;
++	}
++	if (!LoggedFirstPresent)
++		SwitchStartupOk("first acquire");
++
++	if (CopyrightSplashVisible())
++	{
++		DrawCopyrightSplash();
++	}
++	else
++	{
++		CopyBitmap(width, height, pixels);
++	}
++
++	if (!LoggedFirstPresent)
++		SwitchStartupBegin("record");
++	VkCommandBuffer cmd = AsCmd(CommandBuffer);
++	vkResetCommandBuffer(cmd, 0);
++	VkCommandBufferBeginInfo begin{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
++	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++	vkBeginCommandBuffer(cmd, &begin);
++
++	VkImage image = AsImage(SwapImages[imageIndex]);
++	VkImageMemoryBarrier toDst{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
++	toDst.srcAccessMask = 0;
++	toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++	toDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++	toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++	toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	toDst.image = image;
++	toDst.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
++	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toDst);
++
++	VkBufferImageCopy copy{};
++	copy.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
++	copy.imageExtent = { ExtentWidth, ExtentHeight, 1 };
++	vkCmdCopyBufferToImage(cmd, AsBuffer(StagingBuffer), image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
++
++	VkImageMemoryBarrier toPresent{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
++	toPresent.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++	toPresent.dstAccessMask = 0;
++	toPresent.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++	toPresent.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
++	toPresent.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	toPresent.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++	toPresent.image = image;
++	toPresent.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
++	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &toPresent);
++	vkEndCommandBuffer(cmd);
++
++	VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
++	VkSubmitInfo submit{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
++	submit.waitSemaphoreCount = 1;
++	submit.pWaitSemaphores = &acquire;
++	submit.pWaitDstStageMask = &waitStage;
++	submit.commandBufferCount = 1;
++	submit.pCommandBuffers = &cmd;
++	if (!LoggedFirstPresent)
++		SwitchStartupBegin("submit");
++	result = vkQueueSubmit(AsQueue(Queue), 1, &submit, fence);
++	if (result != VK_SUCCESS)
++	{
++		SwitchStartupFailVk("submit", (int)result);
++		return;
++	}
++	waitResult = vkWaitForFences(AsDevice(Device), 1, &fence, VK_TRUE, 2'000'000'000ull);
++	if (waitResult != VK_SUCCESS)
++	{
++		SwitchStartupFailVk("fence", (int)waitResult);
++		return;
++	}
++	if (!LoggedFirstPresent)
++		SwitchStartupOk("submit");
++
++	VkSwapchainKHR swapchain = AsSwapchain(Swapchain);
++	VkPresentInfoKHR present{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
++	present.swapchainCount = 1;
++	present.pSwapchains = &swapchain;
++	present.pImageIndices = &imageIndex;
++	if (!LoggedFirstPresent)
++		SwitchStartupBegin("first present");
++	result = vkQueuePresentKHR(AsQueue(Queue), &present);
++	if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
++		SwitchStartupFailVk("first present", (int)result);
++	else if (!LoggedFirstPresent)
++	{
++		LoggedFirstPresent = true;
++		SwitchStartupOk("first present");
++		if (!SplashLogged)
++		{
++			SplashLogged = true;
++			SwitchStartupLog("OK copyright splash presented");
++		}
++	}
++}
+
+diff --git a/SurrealWidgets/src/window/switch/switch_bitmap_present.h b/SurrealWidgets/src/window/switch/switch_bitmap_present.h
+new file mode 100644
+index 00000000..212ffe7f
+--- /dev/null
++++ b/SurrealWidgets/src/window/switch/switch_bitmap_present.h
+@@ -0,0 +1,61 @@
++#pragma once
++
++#include <cstdint>
++#include <vector>
++
++class SwitchBitmapPresenter
++{
++public:
++	SwitchBitmapPresenter();
++	~SwitchBitmapPresenter();
++
++	void Present(int width, int height, const uint32_t* pixels);
++	void Shutdown();
++	bool CopyrightSplashWaiting();
++	void DismissCopyrightSplash();
++
++private:
++	bool Init();
++	bool CreateSwapchain();
++	bool EnsureStaging(uint32_t width, uint32_t height);
++	uint32_t FindMemoryType(uint32_t typeBits, uint32_t flags) const;
++	void CopyBitmap(int width, int height, const uint32_t* pixels);
++	void LoadCopyrightSplash();
++	void DrawCopyrightSplash();
++	bool CopyrightSplashVisible();
++
++	bool Ready = false;
++	bool Failed = false;
++	bool LoggedFirstPresent = false;
++	bool SplashLoadTried = false;
++	bool SplashLogged = false;
++	uint64_t SplashStartNs = 0;
++	int SplashWidth = 0;
++	int SplashHeight = 0;
++	std::vector<uint32_t> SplashPixels;
++
++	void* Instance = nullptr;
++	void* Surface = nullptr;
++	void* PhysicalDevice = nullptr;
++	void* Device = nullptr;
++	void* Queue = nullptr;
++	void* Swapchain = nullptr;
++	void* CommandPool = nullptr;
++	void* CommandBuffer = nullptr;
++	void* AcquireSemaphore = nullptr;
++	void* RenderFence = nullptr;
++	void* StagingBuffer = nullptr;
++	void* StagingMemory = nullptr;
++	void* StagingMapped = nullptr;
++
++	uint32_t QueueFamily = 0;
++	uint32_t SwapFormat = 0;
++	uint32_t ExtentWidth = 0;
++	uint32_t ExtentHeight = 0;
++	uint32_t ImageCount = 0;
++	uint32_t StagingWidth = 0;
++	uint32_t StagingHeight = 0;
++	uint64_t StagingSize = 0;
++	static constexpr uint32_t MaxImages = 8;
++	void* SwapImages[MaxImages] = {};
++};
+
+diff --git a/SurrealWidgets/src/window/switch/switch_display_backend.cpp b/SurrealWidgets/src/window/switch/switch_display_backend.cpp
+new file mode 100644
+index 00000000..b2d9e2fd
+--- /dev/null
++++ b/SurrealWidgets/src/window/switch/switch_display_backend.cpp
+@@ -0,0 +1,51 @@
++#include "switch_display_backend.h"
++#include "switch_display_window.h"
++#include "surrealwidgets/switch_startup_log.h"
++
++#include <switch.h>
++
++SwitchDisplayBackend::SwitchDisplayBackend()
++{
++	SwitchStartupOpen();
++	SwitchStartupBegin("VI/NWindow");
++	romfsInit();
++	padConfigureInput(1, HidNpadStyleSet_NpadStandard);
++	SwitchStartupOk("VI/NWindow");
++}
++
++std::unique_ptr<DisplayWindow> SwitchDisplayBackend::Create(DisplayWindowHost* windowHost, WidgetType type, DisplayWindow* owner, RenderAPI renderAPI)
++{
++	return std::make_unique<SwitchDisplayWindow>(windowHost, type, owner, renderAPI);
++}
++
++void SwitchDisplayBackend::ProcessEvents()
++{
++	SwitchDisplayWindow::ProcessEvents();
++}
++
++void SwitchDisplayBackend::RunLoop()
++{
++	SwitchDisplayWindow::RunLoop();
++	SwitchStartupLog("OK display-run-loop-exit");
++	SwitchStartupWatchdogStop();
++}
++
++void SwitchDisplayBackend::ExitLoop()
++{
++	SwitchDisplayWindow::ExitLoop();
++}
++
++void* SwitchDisplayBackend::StartTimer(int timeoutMilliseconds, std::function<void()> onTimer)
++{
++	return SwitchDisplayWindow::StartTimer(timeoutMilliseconds, std::move(onTimer));
++}
++
++void SwitchDisplayBackend::StopTimer(void* timerID)
++{
++	SwitchDisplayWindow::StopTimer(timerID);
++}
++
++Size SwitchDisplayBackend::GetScreenSize()
++{
++	return SwitchDisplayWindow::QueryScreenSize();
++}
+
+diff --git a/SurrealWidgets/src/window/switch/switch_display_backend.h b/SurrealWidgets/src/window/switch/switch_display_backend.h
+new file mode 100644
+index 00000000..58ccf690
+--- /dev/null
++++ b/SurrealWidgets/src/window/switch/switch_display_backend.h
+@@ -0,0 +1,19 @@
++#pragma once
++
++#include "window/window.h"
++
++class SwitchDisplayBackend : public DisplayBackend
++{
++public:
++	SwitchDisplayBackend();
++
++	std::unique_ptr<DisplayWindow> Create(DisplayWindowHost* windowHost, WidgetType type, DisplayWindow* owner, RenderAPI renderAPI) override;
++	void ProcessEvents() override;
++	void RunLoop() override;
++	void ExitLoop() override;
++
++	void* StartTimer(int timeoutMilliseconds, std::function<void()> onTimer) override;
++	void StopTimer(void* timerID) override;
++
++	Size GetScreenSize() override;
++};
+
+diff --git a/SurrealWidgets/src/window/switch/switch_display_window.cpp b/SurrealWidgets/src/window/switch/switch_display_window.cpp
+new file mode 100644
+index 00000000..ef3cdc99
+--- /dev/null
++++ b/SurrealWidgets/src/window/switch/switch_display_window.cpp
+@@ -0,0 +1,604 @@
++#include "switch_display_window.h"
++#include "switch_bitmap_present.h"
++#include "surrealwidgets/switch_startup_log.h"
++
++#include <switch.h>
++
++#define VK_USE_PLATFORM_VI_NN
++#include <vulkan/vulkan.h>
++#include <vulkan/vulkan_vi.h>
++
++#include <algorithm>
++#include <stdexcept>
++
++SwitchDisplayWindow* SwitchDisplayWindow::ActiveWindow = nullptr;
++bool SwitchDisplayWindow::ExitRunLoop = false;
++bool SwitchDisplayWindow::PadReady = false;
++bool SwitchDisplayWindow::TouchClick = false;
++unsigned long SwitchDisplayWindow::NextTimerId = 0;
++std::unordered_map<void*, SwitchDisplayWindow::Timer> SwitchDisplayWindow::Timers;
++
++static PadState g_pad;
++static int TouchRangeWidth = 1280;
++static int TouchRangeHeight = 720;
++
++static uint64_t NowMs()
++{
++	return armTicksToNs(armGetSystemTick()) / 1000000ull;
++}
++
++static InputKey PadButtonToKey(u64 button)
++{
++	if (button == HidNpadButton_A) return InputKey::Enter;
++	if (button == HidNpadButton_B) return InputKey::Escape;
++	if (button == HidNpadButton_X) return InputKey::Space;
++	if (button == HidNpadButton_Y) return InputKey::Tab;
++	if (button == HidNpadButton_Plus) return InputKey::Escape;
++	if (button == HidNpadButton_Minus) return InputKey::Tab;
++	if (button == HidNpadButton_Up || button == HidNpadButton_StickLUp) return InputKey::Up;
++	if (button == HidNpadButton_Down || button == HidNpadButton_StickLDown) return InputKey::Down;
++	if (button == HidNpadButton_Left || button == HidNpadButton_StickLLeft) return InputKey::Left;
++	if (button == HidNpadButton_Right || button == HidNpadButton_StickLRight) return InputKey::Right;
++	if (button == HidNpadButton_L) return InputKey::Shift;
++	if (button == HidNpadButton_R) return InputKey::Ctrl;
++	if (button == HidNpadButton_ZL) return InputKey::Alt;
++	if (button == HidNpadButton_ZR) return InputKey::LeftMouse;
++	return InputKey::None;
++}
++
++static void StickDelta(const HidAnalogStickState& stick, float& dx, float& dy)
++{
++	const float dead = 4000.0f;
++	dx = 0.0f;
++	dy = 0.0f;
++	if (stick.x > dead || stick.x < -dead)
++		dx = (float)stick.x / 32767.0f * 12.0f;
++	if (stick.y > dead || stick.y < -dead)
++		dy = -(float)stick.y / 32767.0f * 12.0f;
++}
++
++static float StickAxis(int value)
++{
++	const float dead = 4000.0f;
++	const float limit = 32767.0f;
++	float magnitude = (float)value;
++	if (magnitude < 0.0f)
++		magnitude = -magnitude;
++	if (magnitude <= dead)
++		return 0.0f;
++	float scaled = (magnitude - dead) / (limit - dead);
++	if (scaled > 1.0f)
++		scaled = 1.0f;
++	return value < 0 ? -scaled : scaled;
++}
++
++static float StickDeltaTime()
++{
++	static uint64_t lastTick = 0;
++	uint64_t now = armGetSystemTick();
++	float dt = lastTick ? (float)armTicksToNs(now - lastTick) / 1000000000.0f : (1.0f / 60.0f);
++	lastTick = now;
++	if (dt < 0.001f)
++		dt = 0.001f;
++	if (dt > 0.050f)
++		dt = 0.050f;
++	return dt;
++}
++
++static int TakeWhole(float& remain, float step)
++{
++	remain += step;
++	int whole = (int)remain;
++	remain -= (float)whole;
++	return whole;
++}
++
++static bool StickLButton(u64 button)
++{
++	return button == HidNpadButton_StickLUp || button == HidNpadButton_StickLDown
++		|| button == HidNpadButton_StickLLeft || button == HidNpadButton_StickLRight;
++}
++
++SwitchDisplayWindow::SwitchDisplayWindow(DisplayWindowHost* windowHost, WidgetType type, DisplayWindow* owner, RenderAPI renderAPI)
++	: WindowHost(windowHost), Type(type)
++{
++	(void)owner;
++	(void)renderAPI;
++	RefreshSize();
++	if (!PadReady)
++	{
++		padInitializeDefault(&g_pad);
++		// Output ranges must be set before the touch screen is initialized.
++		if (R_SUCCEEDED(hidSetTouchScreenOutputRanges(PixelWidth, PixelHeight)))
++		{
++			TouchRangeWidth = PixelWidth;
++			TouchRangeHeight = PixelHeight;
++		}
++		hidInitializeTouchScreen();
++		PadReady = true;
++	}
++	CursorPos = Point(PixelWidth / 2.0, PixelHeight / 2.0);
++	ActiveWindow = this;
++	BitmapPresenter = std::make_unique<SwitchBitmapPresenter>();
++	SwitchStartupLog("OK window %dx%d renderAPI=%d nwindow=%p", PixelWidth, PixelHeight, (int)renderAPI, nwindowGetDefault());
++}
++
++SwitchDisplayWindow::~SwitchDisplayWindow()
++{
++	BitmapPresenter.reset();
++	if (ActiveWindow == this)
++		ActiveWindow = nullptr;
++}
++
++void SwitchDisplayWindow::RefreshSize()
++{
++	NWindow* window = nwindowGetDefault();
++	u32 width = 1280;
++	u32 height = 720;
++	if (window && R_SUCCEEDED(nwindowGetDimensions(window, &width, &height)) && width > 0 && height > 0)
++	{
++		PixelWidth = (int)width;
++		PixelHeight = (int)height;
++	}
++}
++
++Size SwitchDisplayWindow::QueryScreenSize()
++{
++	NWindow* window = nwindowGetDefault();
++	u32 width = 1280;
++	u32 height = 720;
++	if (window)
++		nwindowGetDimensions(window, &width, &height);
++	if (width == 0) width = 1280;
++	if (height == 0) height = 720;
++	return Size((double)width, (double)height);
++}
++
++void SwitchDisplayWindow::SetWindowTitle(const std::string& text) { (void)text; }
++void SwitchDisplayWindow::SetWindowIcon(const std::vector<std::shared_ptr<Image>>& images) { (void)images; }
++void SwitchDisplayWindow::SetClientFrame(const Rect& box) { (void)box; }
++void SwitchDisplayWindow::SetWindowResizable(bool enable) { (void)enable; }
++void SwitchDisplayWindow::SetWindowMinSize(int width, int height) { (void)width; (void)height; }
++void SwitchDisplayWindow::SetWindowMaxSize(int width, int height) { (void)width; (void)height; }
++void SwitchDisplayWindow::ShowCursor(bool enable) { (void)enable; }
++void SwitchDisplayWindow::LockKeyboard() {}
++void SwitchDisplayWindow::UnlockKeyboard() {}
++void SwitchDisplayWindow::LockCursor() { CursorLocked = true; }
++void SwitchDisplayWindow::UnlockCursor() { CursorLocked = false; }
++void SwitchDisplayWindow::CaptureMouse() {}
++void SwitchDisplayWindow::ReleaseMouseCapture() {}
++void SwitchDisplayWindow::SetCursor(StandardCursor cursor, std::shared_ptr<CustomCursor> custom) { (void)cursor; (void)custom; }
++void SwitchDisplayWindow::SetBorderColor(uint32_t rgba8) { (void)rgba8; }
++void SwitchDisplayWindow::SetCaptionColor(uint32_t rgba8) { (void)rgba8; }
++void SwitchDisplayWindow::SetCaptionTextColor(uint32_t rgba8) { (void)rgba8; }
++void SwitchDisplayWindow::PresentBitmap(int width, int height, const uint32_t* pixels)
++{
++	if (BitmapPresenter)
++		BitmapPresenter->Present(width, height, pixels);
++}
++
++void SwitchDisplayWindow::Show()
++{
++	Visible = true;
++	Activate();
++	// Switch has no resize event on first show. Without this, window widgets stay 0x0 and paint only the background.
++	if (WindowHost)
++		WindowHost->OnWindowGeometryChanged();
++	NeedsPaint = true;
++}
++
++void SwitchDisplayWindow::ShowFullscreen() { Show(); }
++void SwitchDisplayWindow::ShowMaximized() { Show(); }
++void SwitchDisplayWindow::ShowMinimized() { Show(); }
++void SwitchDisplayWindow::ShowNormal() { Show(); }
++bool SwitchDisplayWindow::IsWindowFullscreen() { return true; }
++void SwitchDisplayWindow::Hide() { Visible = false; }
++
++void SwitchDisplayWindow::Activate()
++{
++	ActiveWindow = this;
++	if (WindowHost)
++		WindowHost->OnWindowActivated();
++}
++
++void SwitchDisplayWindow::Update()
++{
++	NeedsPaint = true;
++}
++
++bool SwitchDisplayWindow::GetKeyState(InputKey key)
++{
++	return KeysDown.find((int)key) != KeysDown.end();
++}
++
++Rect SwitchDisplayWindow::GetClientFrame() const
++{
++	return Rect::xywh(0, 0, PixelWidth, PixelHeight);
++}
++
++Size SwitchDisplayWindow::GetClientSize() const
++{
++	return Size(PixelWidth, PixelHeight);
++}
++
++int SwitchDisplayWindow::GetPixelWidth() const { return PixelWidth; }
++int SwitchDisplayWindow::GetPixelHeight() const { return PixelHeight; }
++double SwitchDisplayWindow::GetDpiScale() const { return 1.0; }
++
++std::string SwitchDisplayWindow::GetClipboardText() { return {}; }
++void SwitchDisplayWindow::SetClipboardText(const std::string& text) { (void)text; }
++
++Point SwitchDisplayWindow::MapFromGlobal(const Point& pos) const { return pos; }
++Point SwitchDisplayWindow::MapToGlobal(const Point& pos) const { return pos; }
++
++void* SwitchDisplayWindow::GetNativeHandle()
++{
++	return nwindowGetDefault();
++}
++
++std::vector<std::string> SwitchDisplayWindow::GetVulkanInstanceExtensions()
++{
++	return { VK_KHR_SURFACE_EXTENSION_NAME, VK_NN_VI_SURFACE_EXTENSION_NAME };
++}
++
++VkSurfaceKHR SwitchDisplayWindow::CreateVulkanSurface(VkInstance instance)
++{
++	// Same VI surface path as vulkan-hello: default NWindow, VK_NN_vi_surface.
++	VkViSurfaceCreateInfoNN info = {};
++	info.sType = VK_STRUCTURE_TYPE_VI_SURFACE_CREATE_INFO_NN;
++	info.window = nwindowGetDefault();
++
++	VkSurfaceKHR surface = VK_NULL_HANDLE;
++	VkResult result = vkCreateViSurfaceNN(instance, &info, nullptr, &surface);
++	if (result != VK_SUCCESS)
++		throw std::runtime_error("vkCreateViSurfaceNN failed");
++	return surface;
++}
++
++void SwitchDisplayWindow::SetKey(InputKey key, bool down)
++{
++	if (key == InputKey::None || !WindowHost)
++		return;
++	if (down)
++	{
++		KeysDown.insert((int)key);
++		if (SwitchStartupClickTrace())
++			SwitchStartupBegin("key handler down");
++		WindowHost->OnWindowKeyDown(key);
++		if (SwitchStartupClickTrace())
++			SwitchStartupOk("key handler down");
++		if (key == InputKey::LeftMouse)
++		{
++			if (SwitchStartupClickTrace())
++				SwitchStartupLog("OK click zr");
++			WindowHost->OnWindowMouseDown(CursorPos, key);
++		}
++		else if (key == InputKey::Enter && SwitchStartupDiagEnabled())
++			SwitchStartupLog("OK click a");
++	}
++	else
++	{
++		KeysDown.erase((int)key);
++		if (key == InputKey::LeftMouse && SwitchStartupClickTrace())
++			SwitchStartupLog("OK release zr");
++		if (SwitchStartupClickTrace())
++			SwitchStartupBegin("key handler up");
++		WindowHost->OnWindowKeyUp(key);
++		if (SwitchStartupClickTrace())
++			SwitchStartupOk("key handler up");
++		if (key == InputKey::LeftMouse)
++			WindowHost->OnWindowMouseUp(CursorPos, key);
++		else if (key == InputKey::Enter && SwitchStartupDiagEnabled())
++			SwitchStartupLog("OK release a");
++	}
++}
++
++void SwitchDisplayWindow::DispatchPad()
++{
++	if (!PadReady)
++	{
++		if (SwitchStartupClickTrace())
++			SwitchStartupLog("OK pad not ready");
++		return;
++	}
++	if (SwitchStartupClickTrace())
++		SwitchStartupBegin("pad update");
++	padUpdate(&g_pad);
++	if (SwitchStartupClickTrace())
++		SwitchStartupOk("pad update");
++
++	if (BitmapPresenter && BitmapPresenter->CopyrightSplashWaiting())
++	{
++		NeedsPaint = true;
++		if (padGetButtonsDown(&g_pad) & HidNpadButton_A)
++		{
++			// The same A both leaves the splash and reaches the launcher as Enter, so Play starts.
++			BitmapPresenter->DismissCopyrightSplash();
++		}
++		else
++		{
++			return;
++		}
++	}
++
++	if (SwitchStartupClickTrace())
++		SwitchStartupBegin("pad buttons");
++	u64 down = padGetButtonsDown(&g_pad);
++	u64 up = padGetButtonsUp(&g_pad);
++	if (SwitchStartupClickTrace())
++		SwitchStartupOk("pad buttons");
++	static const u64 buttons[] = {
++		HidNpadButton_A, HidNpadButton_B, HidNpadButton_X, HidNpadButton_Y,
++		HidNpadButton_Plus, HidNpadButton_Minus,
++		HidNpadButton_Up, HidNpadButton_Down, HidNpadButton_Left, HidNpadButton_Right,
++		HidNpadButton_StickLUp, HidNpadButton_StickLDown, HidNpadButton_StickLLeft, HidNpadButton_StickLRight,
++		HidNpadButton_L, HidNpadButton_R, HidNpadButton_ZL, HidNpadButton_ZR
++	};
++	if (SwitchStartupClickTrace())
++		SwitchStartupBegin("pad keys");
++	const bool spellLearning = SwitchPadSpellLearning();
++	static bool wasSpellLearning = false;
++	if (spellLearning && !wasSpellLearning)
++	{
++		SetKey(InputKey::Up, false);
++		SetKey(InputKey::Down, false);
++		SetKey(InputKey::Left, false);
++		SetKey(InputKey::Right, false);
++	}
++	wasSpellLearning = spellLearning;
++	for (u64 button : buttons)
++	{
++		// Spell tracing moves the wand from the stick as mouse. StickL keys would also
++		// drive aForMove / aSideMove and ignore the mouse-speed slider.
++		if (spellLearning && StickLButton(button))
++		{
++			if (up & button)
++				SetKey(PadButtonToKey(button), false);
++			continue;
++		}
++		InputKey key = PadButtonToKey(button);
++		if (down & button)
++		{
++			if (SwitchStartupClickTrace())
++				SwitchStartupLog("BEGIN pad key down key=%d", (int)key);
++			SetKey(key, true);
++			if (SwitchStartupClickTrace())
++				SwitchStartupLog("OK pad key down key=%d", (int)key);
++		}
++		if (up & button)
++		{
++			// A finger still on the screen keeps the click held after ZR is released.
++			if (key == InputKey::LeftMouse && TouchClick)
++				continue;
++			if (SwitchStartupClickTrace())
++				SwitchStartupLog("BEGIN pad key up key=%d", (int)key);
++			SetKey(key, false);
++			if (SwitchStartupClickTrace())
++				SwitchStartupLog("OK pad key up key=%d", (int)key);
++		}
++	}
++	if (SwitchStartupClickTrace())
++		SwitchStartupOk("pad keys");
++
++	if (SwitchStartupClickTrace())
++		SwitchStartupBegin("pad stick");
++	const float dt = StickDeltaTime();
++	const float sensitivity = SwitchPadMouseSensitivity() / 3.0f;
++	static float mouseRemainX = 0.0f;
++	static float mouseRemainY = 0.0f;
++	static float cursorRemainX = 0.0f;
++	static float cursorRemainY = 0.0f;
++	if (CursorLocked)
++	{
++		if (spellLearning)
++		{
++			// Spell learning: both sticks move the wand as mouse. PlayerInput applies MouseSensitivity.
++			const float mousePerSecond = 180.0f;
++			HidAnalogStickState look = padGetStickPos(&g_pad, 1);
++			HidAnalogStickState move = padGetStickPos(&g_pad, 0);
++			float axisX = StickAxis(look.x) + StickAxis(move.x);
++			float axisY = -StickAxis(look.y) + -StickAxis(move.y);
++			if (axisX > 1.0f) axisX = 1.0f;
++			if (axisX < -1.0f) axisX = -1.0f;
++			if (axisY > 1.0f) axisY = 1.0f;
++			if (axisY < -1.0f) axisY = -1.0f;
++			int dx = TakeWhole(mouseRemainX, axisX * mousePerSecond * dt);
++			int dy = TakeWhole(mouseRemainY, axisY * mousePerSecond * dt);
++			if ((dx != 0 || dy != 0) && WindowHost)
++				WindowHost->OnWindowRawMouseMove(dx, dy);
++		}
++		else
++		{
++			// Gameplay: left stick only moves (digital StickL keys). Right stick looks
++			// with the same per-frame step as the modern-stick build.
++			mouseRemainX = 0.0f;
++			mouseRemainY = 0.0f;
++			float dx = 0.0f;
++			float dy = 0.0f;
++			StickDelta(padGetStickPos(&g_pad, 1), dx, dy);
++			if ((dx != 0.0f || dy != 0.0f) && WindowHost)
++				WindowHost->OnWindowRawMouseMove((int)dx, (int)dy);
++		}
++	}
++	else
++	{
++		// Menus: left stick moves the cursor. ZR stays click.
++		mouseRemainX = 0.0f;
++		mouseRemainY = 0.0f;
++		const float cursorPerSecond = 220.0f * sensitivity;
++		HidAnalogStickState move = padGetStickPos(&g_pad, 0);
++		int dx = TakeWhole(cursorRemainX, StickAxis(move.x) * cursorPerSecond * dt);
++		int dy = TakeWhole(cursorRemainY, -StickAxis(move.y) * cursorPerSecond * dt);
++		if (dx != 0 || dy != 0)
++		{
++			CursorPos.x = std::clamp(CursorPos.x + dx, 0.0, (double)PixelWidth - 1);
++			CursorPos.y = std::clamp(CursorPos.y + dy, 0.0, (double)PixelHeight - 1);
++			if (WindowHost)
++				WindowHost->OnWindowMouseMove(CursorPos);
++		}
++	}
++	if (SwitchStartupClickTrace())
++		SwitchStartupOk("pad stick");
++
++	DispatchTouch();
++}
++
++void SwitchDisplayWindow::DispatchTouch()
++{
++	HidTouchScreenState state = {};
++	if (hidGetTouchScreenStates(&state, 1) == 0 || state.count <= 0)
++	{
++		if (TouchClick)
++		{
++			TouchClick = false;
++			const bool zrHeld = (padGetButtons(&g_pad) & HidNpadButton_ZR) != 0;
++			if (!zrHeld)
++				SetKey(InputKey::LeftMouse, false);
++		}
++		return;
++	}
++
++	// Scale the touch sample from the configured panel range into the window.
++	const HidTouchState& touch = state.touches[0];
++	const double touchW = TouchRangeWidth > 1 ? (double)TouchRangeWidth : 1280.0;
++	const double touchH = TouchRangeHeight > 1 ? (double)TouchRangeHeight : 720.0;
++	double x = (double)touch.x * (double)(PixelWidth - 1) / (touchW - 1.0);
++	double y = (double)touch.y * (double)(PixelHeight - 1) / (touchH - 1.0);
++	x = std::clamp(x, 0.0, (double)PixelWidth - 1);
++	y = std::clamp(y, 0.0, (double)PixelHeight - 1);
++
++	static double lastX = 0.0;
++	static double lastY = 0.0;
++	static float remainX = 0.0f;
++	static float remainY = 0.0f;
++	const bool started = !TouchClick;
++	if (started)
++	{
++		remainX = 0.0f;
++		remainY = 0.0f;
++	}
++	if (CursorLocked)
++	{
++		// Finger drag sends raw mouse motion, matching the earlier touch build.
++		// That moves the menu cursor when it stays locked, and moves the spell wand.
++		// Right-stick look stays on the separate per-frame stick step.
++		if (!started && WindowHost)
++		{
++			int dx = TakeWhole(remainX, (float)(x - lastX));
++			int dy = TakeWhole(remainY, (float)(y - lastY));
++			if (dx != 0 || dy != 0)
++				WindowHost->OnWindowRawMouseMove(dx, dy);
++		}
++		CursorPos = Point(x, y);
++	}
++	else
++	{
++		CursorPos = Point(x, y);
++		if (WindowHost)
++			WindowHost->OnWindowMouseMove(CursorPos);
++	}
++	lastX = x;
++	lastY = y;
++
++	if (started)
++	{
++		TouchClick = true;
++		if (!KeysDown.count((int)InputKey::LeftMouse))
++			SetKey(InputKey::LeftMouse, true);
++	}
++}
++
++void SwitchDisplayWindow::ProcessEvents()
++{
++	const bool trace = SwitchStartupClickTrace();
++	if (trace)
++		SwitchStartupBegin("applet loop");
++	if (!appletMainLoop())
++	{
++		if (ActiveWindow && ActiveWindow->WindowHost)
++			ActiveWindow->WindowHost->OnWindowClose();
++		ExitRunLoop = true;
++		if (trace)
++			SwitchStartupLog("OK applet loop exit");
++		return;
++	}
++	if (trace)
++		SwitchStartupOk("applet loop");
++
++	if (ActiveWindow)
++	{
++		int oldW = ActiveWindow->PixelWidth;
++		int oldH = ActiveWindow->PixelHeight;
++		ActiveWindow->RefreshSize();
++		if ((oldW != ActiveWindow->PixelWidth || oldH != ActiveWindow->PixelHeight) && ActiveWindow->WindowHost)
++			ActiveWindow->WindowHost->OnWindowGeometryChanged();
++		if (trace)
++			SwitchStartupBegin("dispatch pad");
++		ActiveWindow->DispatchPad();
++		if (SwitchStartupClickTrace())
++			SwitchStartupOk("dispatch pad");
++		if (!ExitRunLoop && ActiveWindow->NeedsPaint && ActiveWindow->Visible && ActiveWindow->WindowHost)
++		{
++			ActiveWindow->NeedsPaint = false;
++			if (SwitchStartupClickTrace())
++				SwitchStartupBegin("window paint");
++			ActiveWindow->WindowHost->OnWindowPaint();
++			if (SwitchStartupClickTrace())
++				SwitchStartupOk("window paint");
++		}
++	}
++
++	if (SwitchStartupClickTrace())
++		SwitchStartupBegin("window timers");
++	uint64_t now = NowMs();
++	std::vector<void*> due;
++	for (auto& entry : Timers)
++	{
++		if (now >= entry.second.nextTick)
++			due.push_back(entry.first);
++	}
++	for (void* id : due)
++	{
++		auto it = Timers.find(id);
++		if (it == Timers.end())
++			continue;
++		auto callback = it->second.onTimer;
++		it->second.nextTick = now + (uint64_t)std::max(it->second.timeoutMilliseconds, 1);
++		if (callback)
++			callback();
++	}
++	if (SwitchStartupClickTrace())
++		SwitchStartupOk("window timers");
++}
++
++void SwitchDisplayWindow::RunLoop()
++{
++	ExitRunLoop = false;
++	while (!ExitRunLoop)
++	{
++		ProcessEvents();
++		svcSleepThread(1000000ull);
++	}
++	ExitRunLoop = false;
++}
++
++void SwitchDisplayWindow::ExitLoop()
++{
++	ExitRunLoop = true;
++}
++
++void* SwitchDisplayWindow::StartTimer(int timeoutMilliseconds, std::function<void()> onTimer)
++{
++	void* id = (void*)(uintptr_t)++NextTimerId;
++	Timer timer;
++	timer.timeoutMilliseconds = timeoutMilliseconds;
++	timer.nextTick = NowMs() + (uint64_t)std::max(timeoutMilliseconds, 1);
++	timer.onTimer = std::move(onTimer);
++	Timers[id] = std::move(timer);
++	return id;
++}
++
++void SwitchDisplayWindow::StopTimer(void* timerID)
++{
++	Timers.erase(timerID);
++}
+
+diff --git a/SurrealWidgets/src/window/switch/switch_display_window.h b/SurrealWidgets/src/window/switch/switch_display_window.h
+new file mode 100644
+index 00000000..572d80d4
+--- /dev/null
++++ b/SurrealWidgets/src/window/switch/switch_display_window.h
+@@ -0,0 +1,102 @@
++#pragma once
++
++#include <cstdint>
++#include <functional>
++#include <memory>
++#include <unordered_map>
++#include <unordered_set>
++#include <surrealwidgets/window/window.h>
++
++class SwitchBitmapPresenter;
++
++class SwitchDisplayWindow : public DisplayWindow
++{
++public:
++	SwitchDisplayWindow(DisplayWindowHost* windowHost, WidgetType type, DisplayWindow* owner, RenderAPI renderAPI);
++	~SwitchDisplayWindow() override;
++
++	void SetWindowTitle(const std::string& text) override;
++	void SetWindowIcon(const std::vector<std::shared_ptr<Image>>& images) override;
++	void SetClientFrame(const Rect& box) override;
++	void Show() override;
++	void ShowFullscreen() override;
++	void ShowMaximized() override;
++	void ShowMinimized() override;
++	void ShowNormal() override;
++	void SetWindowResizable(bool enable) override;
++	void SetWindowMinSize(int width, int height) override;
++	void SetWindowMaxSize(int width, int height) override;
++	bool IsWindowFullscreen() override;
++	void Hide() override;
++	void Activate() override;
++	void ShowCursor(bool enable) override;
++	void LockKeyboard() override;
++	void UnlockKeyboard() override;
++	void LockCursor() override;
++	void UnlockCursor() override;
++	void CaptureMouse() override;
++	void ReleaseMouseCapture() override;
++	void Update() override;
++	bool GetKeyState(InputKey key) override;
++	void SetCursor(StandardCursor cursor, std::shared_ptr<CustomCursor> custom) override;
++
++	Rect GetClientFrame() const override;
++	Size GetClientSize() const override;
++	int GetPixelWidth() const override;
++	int GetPixelHeight() const override;
++	double GetDpiScale() const override;
++
++	void PresentBitmap(int width, int height, const uint32_t* pixels) override;
++
++	void SetBorderColor(uint32_t rgba8) override;
++	void SetCaptionColor(uint32_t rgba8) override;
++	void SetCaptionTextColor(uint32_t rgba8) override;
++
++	std::string GetClipboardText() override;
++	void SetClipboardText(const std::string& text) override;
++
++	Point MapFromGlobal(const Point& pos) const override;
++	Point MapToGlobal(const Point& pos) const override;
++
++	void* GetNativeHandle() override;
++
++	std::vector<std::string> GetVulkanInstanceExtensions() override;
++	VkSurfaceKHR CreateVulkanSurface(VkInstance instance) override;
++
++	static void ProcessEvents();
++	static void RunLoop();
++	static void ExitLoop();
++	static void* StartTimer(int timeoutMilliseconds, std::function<void()> onTimer);
++	static void StopTimer(void* timerID);
++	static Size QueryScreenSize();
++
++private:
++	void RefreshSize();
++	void DispatchPad();
++	void DispatchTouch();
++	void SetKey(InputKey key, bool down);
++
++	DisplayWindowHost* WindowHost = nullptr;
++	WidgetType Type = WidgetType::Window;
++	bool Visible = false;
++	bool NeedsPaint = false;
++	bool CursorLocked = false;
++	int PixelWidth = 1280;
++	int PixelHeight = 720;
++	Point CursorPos;
++	std::unordered_set<int> KeysDown;
++	std::unique_ptr<SwitchBitmapPresenter> BitmapPresenter;
++
++	static SwitchDisplayWindow* ActiveWindow;
++	static bool ExitRunLoop;
++	static bool PadReady;
++	static bool TouchClick;
++	static unsigned long NextTimerId;
++	struct Timer
++	{
++		int timeoutMilliseconds = 0;
++		uint64_t nextTick = 0;
++		std::function<void()> onTimer;
++	};
++	static std::unordered_map<void*, Timer> Timers;
++};
+
+diff --git a/SurrealWidgets/src/window/switch/switch_startup_log.cpp b/SurrealWidgets/src/window/switch/switch_startup_log.cpp
+new file mode 100644
+index 00000000..78b432d7
+--- /dev/null
++++ b/SurrealWidgets/src/window/switch/switch_startup_log.cpp
+@@ -0,0 +1,287 @@
++#include "surrealwidgets/switch_startup_log.h"
++
++#include <switch.h>
++#include <switch/arm/thread_context.h>
++
++#include <atomic>
++#include <cstdarg>
++#include <csignal>
++#include <cstdio>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <sys/stat.h>
++#include <thread>
++#include <chrono>
++#include <unistd.h>
++
++static const char* const kLogDir = "sdmc:/switch/flipendo";
++static const char* const kLogPath = "sdmc:/switch/flipendo/startup.log";
++
++static FILE* g_log = nullptr;
++static int g_logFd = -1;
++static std::mutex g_mutex;
++static std::atomic<bool> g_watchdogRun{false};
++static std::thread g_watchdog;
++static char g_stage[128] = "none";
++static std::atomic<bool> g_crashHandlersInstalled{false};
++static std::atomic<bool> g_presentTrace{false};
++static std::atomic<bool> g_clickTrace{false};
++static std::atomic<bool> g_saveDrawTrace{false};
++
++static void EnsureDir()
++{
++	mkdir("sdmc:/switch", 0777);
++	mkdir(kLogDir, 0777);
++}
++
++void SwitchStartupOpen()
++{
++	std::lock_guard<std::mutex> lock(g_mutex);
++	if (g_log)
++		return;
++	EnsureDir();
++	g_log = fopen(kLogPath, "w");
++	if (!g_log)
++		return;
++	setvbuf(g_log, nullptr, _IONBF, 0);
++	g_logFd = fileno(g_log);
++	fprintf(g_log, "BEGIN log path=%s diag=%d\n", kLogPath, SwitchStartupDiagEnabled() ? 1 : 0);
++	fflush(g_log);
++}
++
++static void CrashSignalName(int sig, char* out, size_t outSize)
++{
++	const char* name = "SIGNAL";
++	switch (sig)
++	{
++	case SIGSEGV: name = "SIGSEGV"; break;
++	case SIGABRT: name = "SIGABRT"; break;
++	case SIGBUS: name = "SIGBUS"; break;
++	case SIGILL: name = "SIGILL"; break;
++	case SIGFPE: name = "SIGFPE"; break;
++	default: break;
++	}
++	std::snprintf(out, outSize, "FAIL signal %s stage=%s\n", name, g_stage);
++}
++
++static void CrashSignalHandler(int sig)
++{
++	char line[192];
++	CrashSignalName(sig, line, sizeof(line));
++	if (g_logFd >= 0)
++	{
++		size_t len = 0;
++		while (line[len] && len + 1 < sizeof(line))
++			++len;
++		(void)!write(g_logFd, line, len);
++		fsync(g_logFd);
++	}
++	std::signal(sig, SIG_DFL);
++	std::raise(sig);
++}
++
++static void WriteCrashLine(const char* line)
++{
++	if (g_logFd < 0 || !line)
++		return;
++	size_t len = 0;
++	while (line[len] && len + 1 < 512)
++		++len;
++	(void)!write(g_logFd, line, len);
++	fsync(g_logFd);
++}
++
++// libounce calls this for CPU faults. POSIX SIGSEGV is not raised on this path.
++extern "C" void __libnx_exception_handler(ThreadExceptionDump* ctx)
++{
++	char stage[128];
++	memcpy(stage, g_stage, sizeof(stage));
++	stage[sizeof(stage) - 1] = 0;
++
++	char line[384];
++	if (ctx)
++	{
++		std::snprintf(line, sizeof(line),
++			"FAIL cpu-exception stage=%s desc=0x%x pc=0x%llx far=0x%llx esr=0x%x lr=0x%llx\n",
++			stage,
++			ctx->error_desc,
++			(unsigned long long)ctx->pc.x,
++			(unsigned long long)ctx->far.x,
++			ctx->esr,
++			(unsigned long long)ctx->lr.x);
++	}
++	else
++	{
++		std::snprintf(line, sizeof(line), "FAIL cpu-exception stage=%s\n", stage);
++	}
++	WriteCrashLine(line);
++}
++
++void SwitchStartupInstallCrashHandlers()
++{
++	SwitchStartupOpen();
++	if (g_crashHandlersInstalled.exchange(true))
++		return;
++	std::signal(SIGSEGV, CrashSignalHandler);
++	std::signal(SIGABRT, CrashSignalHandler);
++	std::signal(SIGBUS, CrashSignalHandler);
++	std::signal(SIGILL, CrashSignalHandler);
++	std::signal(SIGFPE, CrashSignalHandler);
++	SwitchStartupLog("OK crash-handlers");
++	SwitchStartupLog("OK cpu-exception-handler");
++}
++
++void SwitchStartupLog(const char* fmt, ...)
++{
++	SwitchStartupOpen();
++	char line[160];
++	va_list args;
++	va_start(args, fmt);
++	vsnprintf(line, sizeof(line), fmt, args);
++	va_end(args);
++	{
++		std::lock_guard<std::mutex> lock(g_mutex);
++		if (g_log)
++		{
++			fputs(line, g_log);
++			fputc('\n', g_log);
++			fflush(g_log);
++		}
++	}
++}
++
++void SwitchStartupBegin(const char* stage)
++{
++	{
++		std::lock_guard<std::mutex> lock(g_mutex);
++		strncpy(g_stage, stage ? stage : "none", sizeof(g_stage) - 1);
++		g_stage[sizeof(g_stage) - 1] = 0;
++	}
++	SwitchStartupLog("BEGIN %s", stage ? stage : "");
++}
++
++void SwitchStartupOk(const char* stage)
++{
++	SwitchStartupLog("OK %s", stage ? stage : "");
++}
++
++void SwitchStartupFail(const char* stage, const char* detail)
++{
++	SwitchStartupLog("FAIL %s %s", stage ? stage : "", detail ? detail : "");
++}
++
++void SwitchStartupFailVk(const char* stage, int vkResult)
++{
++	SwitchStartupLog("FAIL %s VkResult=%d", stage ? stage : "", vkResult);
++}
++
++bool SwitchStartupDiagEnabled()
++{
++#if defined(FLIPENDO_SWITCH2_DIAG)
++	return true;
++#else
++	return false;
++#endif
++}
++
++void SwitchStartupSetSaveDrawTrace(bool enabled)
++{
++	g_saveDrawTrace.store(enabled);
++}
++
++bool SwitchStartupSaveDrawTrace()
++{
++	return g_saveDrawTrace.load();
++}
++
++void SwitchStartupSetStage(const char* stage)
++{
++	std::lock_guard<std::mutex> lock(g_mutex);
++	strncpy(g_stage, stage ? stage : "none", sizeof(g_stage) - 1);
++	g_stage[sizeof(g_stage) - 1] = 0;
++}
++
++void SwitchStartupArmPresentTrace()
++{
++	// Per-frame present markers made the HP1 menu cursor crawl on SD. Keep this disarmed.
++	(void)g_presentTrace;
++}
++
++bool SwitchStartupPresentTrace()
++{
++	return false;
++}
++
++void SwitchStartupArmClickTrace()
++{
++	// Per-frame click markers wrote startup.log on every Lev_Tut1 frame. Keep this disarmed.
++	// ZR-release input traces stay on this flag: DIAG=ON play builds were flushing ~26
++	// unbuffered startup.log lines on every Flipendo fire.
++	(void)g_clickTrace;
++}
++
++bool SwitchStartupClickTrace()
++{
++	return false;
++}
++
++void SwitchStartupDisarmClickTrace()
++{
++	g_clickTrace.store(false);
++}
++
++static void WatchdogMain()
++{
++	while (g_watchdogRun.load())
++	{
++		std::this_thread::sleep_for(std::chrono::seconds(2));
++		if (!g_watchdogRun.load())
++			break;
++		char stage[128];
++		{
++			std::lock_guard<std::mutex> lock(g_mutex);
++			memcpy(stage, g_stage, sizeof(stage));
++		}
++		SwitchStartupLog("WATCHDOG still in %s", stage);
++	}
++}
++
++void SwitchStartupWatchdogStart()
++{
++	// The 2-second frame watchdog wrote WATCHDOG lines during play. Leave it stopped.
++	(void)&WatchdogMain;
++	SwitchStartupOpen();
++}
++
++void SwitchStartupWatchdogStop()
++{
++	if (!g_watchdogRun.exchange(false))
++		return;
++	if (g_watchdog.joinable())
++		g_watchdog.join();
++	SwitchStartupLog("OK watchdog-stop");
++}
++
++static std::atomic<float> g_mouseSensitivity{3.0f};
++static std::atomic<bool> g_spellLearning{false};
++
++void SwitchPadSetInputState(float mouseSensitivity, bool spellLearning)
++{
++	if (mouseSensitivity < 0.2f)
++		mouseSensitivity = 0.2f;
++	if (mouseSensitivity > 10.0f)
++		mouseSensitivity = 10.0f;
++	g_mouseSensitivity.store(mouseSensitivity);
++	g_spellLearning.store(spellLearning);
++}
++
++float SwitchPadMouseSensitivity()
++{
++	return g_mouseSensitivity.load();
++}
++
++bool SwitchPadSpellLearning()
++{
++	return g_spellLearning.load();
++}
+
+diff --git a/SurrealWidgets/src/window/window.cpp b/SurrealWidgets/src/window/window.cpp
+index f3ebe616..6711fadc 100644
+--- a/SurrealWidgets/src/window/window.cpp
++++ b/SurrealWidgets/src/window/window.cpp
+@@ -116,6 +116,7 @@ std::unique_ptr<DisplayBackend> DisplayBackend::TryCreateBackend()
+ 	{
+ 		backend = TryCreateWin32();
+ 		if (!backend) backend = TryCreateCocoa();
++		if (!backend) backend = TryCreateSwitch();
+ 		if (!backend) backend = TryCreateWayland();
+ 		if (!backend) backend = TryCreateX11();
+ 		if (!backend) backend = TryCreateSDL3();
+@@ -243,3 +244,28 @@ std::unique_ptr<DisplayBackend> DisplayBackend::TryCreateCocoa()
+ }
+ 
+ #endif
++
++#ifdef USE_SWITCH_NWINDOW
++
++#include "switch/switch_display_backend.h"
++
++std::unique_ptr<DisplayBackend> DisplayBackend::TryCreateSwitch()
++{
++	try
++	{
++		return std::make_unique<SwitchDisplayBackend>();
++	}
++	catch (...)
++	{
++		return nullptr;
++	}
++}
++
++#else
++
++std::unique_ptr<DisplayBackend> DisplayBackend::TryCreateSwitch()
++{
++	return nullptr;
++}
++
++#endif

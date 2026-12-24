@@ -1,0 +1,1835 @@
+flipendo: build (src/knowwonder/, src/hp1/), natives, engine loop (input and KnowWonder's mouse axis scale, console, saves, view), missing data messages
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 330b050a..1e38a9bf 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2,11 +2,26 @@ cmake_minimum_required(VERSION 3.15)
+ 
+ project(SurrealEngine)
+ 
++# Flipendo platform options (Switch 2, Discord, desktop extras). No-op when the file is absent.
++include(${CMAKE_CURRENT_SOURCE_DIR}/../flipendo-platform.cmake OPTIONAL)
++
+ add_subdirectory(Thirdparty/openmpt)
+ add_subdirectory(SurrealGPU)
+ add_subdirectory(SurrealWidgets)
+ 
+-if (WIN32 OR APPLE)
++if (WIN32 OR APPLE OR FLIPENDO_SWITCH2 OR NINTENDO_SWITCH)
++	if(FLIPENDO_SWITCH2 OR NINTENDO_SWITCH)
++		# switch-openal-soft's SDL2 backend pulls EGL/OunceVK into a volk build.
++		set(ALSOFT_BACKEND_SDL2 OFF CACHE BOOL "" FORCE)
++		set(ALSOFT_BACKEND_ALSA OFF CACHE BOOL "" FORCE)
++		set(ALSOFT_BACKEND_PULSEAUDIO OFF CACHE BOOL "" FORCE)
++		set(ALSOFT_BACKEND_PIPEWIRE OFF CACHE BOOL "" FORCE)
++		set(ALSOFT_BACKEND_OSS OFF CACHE BOOL "" FORCE)
++		set(ALSOFT_EXAMPLES OFF CACHE BOOL "" FORCE)
++		set(ALSOFT_UTILS OFF CACHE BOOL "" FORCE)
++		set(ALSOFT_TESTS OFF CACHE BOOL "" FORCE)
++		set(LIBTYPE STATIC CACHE STRING "" FORCE)
++	endif()
+ 	add_subdirectory(Thirdparty/openal-soft)
+ endif()
+ 
+@@ -1127,6 +1142,18 @@ elseif(HAIKU)
+ 	set(THIRDPARTY_SOURCES ${THIRDPARTY_SOURCES} ${THIRDPARTY_UNIX_SOURCES})
+ 	add_definitions(-DUNIX -D_UNIX)
+ 	add_link_options(-pthread)
++elseif(FLIPENDO_SWITCH2 OR NINTENDO_SWITCH)
++	# Switch 2: POSIX-ish libc, OpenAL and Vulkan. No ALSA.
++	set(SURREALCOMMON_SOURCES ${SURREALCOMMON_SOURCES})
++	# Vendored OpenAL (null backend until a Switch audio path exists). Keep the OpenAL API.
++	# vulkan-hello links -lvulkan -lnx; volk binds the static OunceVK ICD.
++	set(SURREALCOMMON_LIBS ${SURREALCOMMON_LIBS} OpenAL::OpenAL vulkan nx)
++	set(THIRDPARTY_SOURCES ${THIRDPARTY_SOURCES} ${THIRDPARTY_UNIX_SOURCES})
++	add_definitions(-DUNIX -D_UNIX -DFLIPENDO_SWITCH2)
++	if(NOT FLIPENDO_ENABLE_DISCORD)
++		add_definitions(-DFLIPENDO_ENABLE_DISCORD=0)
++	endif()
++	add_link_options(-pthread)
+ else()
+ 	set(SURREALCOMMON_SOURCES ${SURREALCOMMON_SOURCES})
+ 	set(SURREALCOMMON_LIBS ${SURREALCOMMON_LIBS} ${SURREALCOMMON_UNIX_LIBS} ${CMAKE_DL_LIBS} -lasound)
+@@ -1149,6 +1176,9 @@ target_include_directories(SurrealVideo PRIVATE SurrealVideo)
+ set_target_properties(SurrealVideo PROPERTIES CXX_STANDARD 20)
+ set_target_properties(SurrealVideo PROPERTIES C_STANDARD 17)
+ 
++# Flipendo's code (src/knowwonder/, src/hp1/) lives outside this subtree
++include(${CMAKE_CURRENT_SOURCE_DIR}/../flipendo.cmake OPTIONAL)
++
+ add_library(SurrealCommon STATIC ${SURREALCOMMON_SOURCES} ${THIRDPARTY_SOURCES})
+ set_target_properties(SurrealCommon PROPERTIES CXX_STANDARD 20)
+ target_precompile_headers(SurrealCommon PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/SurrealEngine/Precomp.h>)
+@@ -1157,13 +1187,15 @@ add_executable(SurrealEngine WIN32 MACOSX_BUNDLE ${SURREALENGINE_SOURCES})
+ target_link_libraries(SurrealEngine SurrealCommon ${SURREALCOMMON_LIBS})
+ set_target_properties(SurrealEngine PROPERTIES CXX_STANDARD 20)
+ 
+-add_executable(SurrealEditor WIN32 MACOSX_BUNDLE ${SURREALEDITOR_SOURCES})
+-target_link_libraries(SurrealEditor SurrealCommon ${SURREALCOMMON_LIBS})
+-set_target_properties(SurrealEditor PROPERTIES CXX_STANDARD 20)
++if(NOT DEFINED FLIPENDO_DESKTOP_EXTRAS OR FLIPENDO_DESKTOP_EXTRAS)
++	add_executable(SurrealEditor WIN32 MACOSX_BUNDLE ${SURREALEDITOR_SOURCES})
++	target_link_libraries(SurrealEditor SurrealCommon ${SURREALCOMMON_LIBS})
++	set_target_properties(SurrealEditor PROPERTIES CXX_STANDARD 20)
+ 
+-add_executable(SurrealDebugger ${SURREALDEBUGGER_SOURCES})
+-target_link_libraries(SurrealDebugger SurrealCommon ${SURREALCOMMON_LIBS})
+-set_target_properties(SurrealDebugger PROPERTIES CXX_STANDARD 20)
++	add_executable(SurrealDebugger ${SURREALDEBUGGER_SOURCES})
++	target_link_libraries(SurrealDebugger SurrealCommon ${SURREALCOMMON_LIBS})
++	set_target_properties(SurrealDebugger PROPERTIES CXX_STANDARD 20)
++endif()
+ 
+ function( create_zip_source_groups FOLDER_NAME ZIP_DIR )
+ 	file(GLOB ZIP_SRCS ${ZIP_DIR}/*)
+@@ -1179,18 +1211,28 @@ endfunction()
+ 
+ function( add_zip ZIP_NAME ZIP_DIR )
+ 
++	# Find the files in the directory
++	file(GLOB_RECURSE ZIP_SRCS CONFIGURE_DEPENDS ${ZIP_DIR}/*)
++
++	# CMake substitutes an add_executable() name only when that target can run on
++	# the build host. Cross compiles therefore invoke a host zipdir by path.
++	if(CMAKE_CROSSCOMPILING)
++		set(_zipdir_cmd "${FLIPENDO_HOST_ZIPDIR}")
++		set(_zipdir_dep zipdir_host)
++	else()
++		set(_zipdir_cmd "$<TARGET_FILE:zipdir>")
++		set(_zipdir_dep zipdir)
++	endif()
++
+ 	# Add command for building the zip file
+ 	add_custom_command( OUTPUT ${CMAKE_BINARY_DIR}/${ZIP_NAME}
+-		COMMAND zipdir ${CMAKE_BINARY_DIR}/${ZIP_NAME} ${ZIP_DIR}
+-		DEPENDS zipdir )
+-
+-	# Find the files in the directory
+-	file(GLOB_RECURSE ZIP_SRCS ${ZIP_DIR}/*)
++		COMMAND ${_zipdir_cmd} ${CMAKE_BINARY_DIR}/${ZIP_NAME} ${ZIP_DIR}
++		DEPENDS ${_zipdir_dep} ${ZIP_SRCS}
++		COMMENT "Generating ${ZIP_NAME}"
++		VERBATIM )
+ 
+ 	# Create target project for the zip file
+-	# Touch zipdir executable to force rebuild of the zip file if any of the resource files change
+ 	add_custom_target( Resources ALL
+-		COMMAND ${CMAKE_COMMAND} -E touch $<TARGET_FILE:zipdir>
+ 		DEPENDS ${CMAKE_BINARY_DIR}/${ZIP_NAME}
+ 		SOURCES ${ZIP_SRCS})
+ 
+@@ -1220,19 +1262,26 @@ set(ZIPDIR_SOURCES
+ 	Thirdparty/miniz/miniz.h
+ )
+ 
+-add_executable(zipdir ${ZIPDIR_SOURCES})
+-set_target_properties(zipdir PROPERTIES CXX_STANDARD 20)
+-set_target_properties(zipdir PROPERTIES C_STANDARD 17)
+-if (APPLE)
+-	target_link_libraries(zipdir "-framework CoreFoundation")
+-elseif(HAIKU)
+-	target_link_libraries(zipdir "-lbe")
++if(CMAKE_CROSSCOMPILING)
++	include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/pk3-host-zipdir.cmake)
++	flipendo_add_host_zipdir()
++else()
++	add_executable(zipdir ${ZIPDIR_SOURCES})
++	set_target_properties(zipdir PROPERTIES CXX_STANDARD 20)
++	set_target_properties(zipdir PROPERTIES C_STANDARD 17)
++	if (APPLE)
++		target_link_libraries(zipdir "-framework CoreFoundation")
++	elseif(HAIKU)
++		target_link_libraries(zipdir "-lbe")
++	endif()
+ endif()
+ 
+ add_zip(SurrealEngine.pk3 ${CMAKE_CURRENT_SOURCE_DIR}/Resources)
+ 
+ add_dependencies(SurrealEngine Resources)
+-add_dependencies(SurrealEditor Resources)
++if(TARGET SurrealEditor)
++	add_dependencies(SurrealEditor Resources)
++endif()
+ 
+ if(WIN32)
+ 	add_custom_command(TARGET SurrealEngine POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:OpenAL::OpenAL>" $<TARGET_FILE_DIR:SurrealEngine>)
+@@ -1274,5 +1323,9 @@ if(MSVC)
+ endif()
+ 
+ install(TARGETS SurrealEngine RUNTIME DESTINATION bin BUNDLE DESTINATION app)
+-install(TARGETS SurrealEditor RUNTIME DESTINATION bin BUNDLE DESTINATION app)
+-install(TARGETS SurrealDebugger RUNTIME DESTINATION bin)
++if(TARGET SurrealEditor)
++	install(TARGETS SurrealEditor RUNTIME DESTINATION bin BUNDLE DESTINATION app)
++endif()
++if(TARGET SurrealDebugger)
++	install(TARGETS SurrealDebugger RUNTIME DESTINATION bin)
++endif()
+
+diff --git a/SurrealEngine/Engine.cpp b/SurrealEngine/Engine.cpp
+index 6908d4d7..06d81a32 100644
+--- a/SurrealEngine/Engine.cpp
++++ b/SurrealEngine/Engine.cpp
+@@ -1,6 +1,9 @@
+ 
+ #include "Precomp.h"
+ #include "Engine.h"
++#include "KW.h"
++#include "HP1.h"
++#include "HP2.h"
+ #include "Utils/File.h"
+ #include "Utils/StrTools.h"
+ #include "Utils/SHA1Sum.h"
+@@ -59,7 +62,9 @@
+ #include "VM/ScriptCall.h"
+ #include "Video/VideoPlayer.h"
+ #include "Utils/Convert.h"
++#include <surrealwidgets/switch_startup_log.h>
+ #include <chrono>
++#include <exception>
+ #include <set>
+ 
+ Engine* engine = nullptr;
+@@ -117,6 +122,7 @@ Engine::~Engine()
+ 
+ void Engine::Run()
+ {
++	LogMessage("Flipendo " + KW::FlipendoVersion());
+ 	LogMessage("Game: " + LaunchInfo.gameName + " (Version: " + LaunchInfo.gameVersionString + ")");
+ 	LoadEngineSettings();
+ 	LogMessage("Loaded Engine settings");
+@@ -124,10 +130,19 @@ void Engine::Run()
+ 	LogMessage("Loaded key bindings");
+ 	LogGamePackageSHA1Sums();
+ 
++	// HP2's front end (New Game, Load Game, Options) is Game.exe's, before the engine starts
++	if (LaunchInfo.IsHarryPotter2() && LaunchInfo.url.empty() && !HP2::RunFrontEnd())
++		return;
++	if (LaunchInfo.IsHarryPotter2()) // appInit: the slot folder's persistent actor files into the cache (src/hp2/HP2Persist.cpp)
++		HP2::LoadPersistentActorCache();
++
+ 	OpenWindow();
+ 
+ 	audiodev->InitDevice();
++	SwitchStartupLog("OK after-audio");
++	SwitchStartupBegin("render subsystem");
+ 	render = std::make_unique<RenderSubsystem>(window->GetRenderDevice());
++	SwitchStartupOk("render subsystem");
+ 
+ 	if (engine->LaunchInfo.ue1Version > 219 && !client->StartupFullscreen)
+ 		viewport->bWindowsMouseAvailable() = true;
+@@ -140,22 +155,33 @@ void Engine::Run()
+ 	}
+ 
+ 	if (!LaunchInfo.noEntryMap)
++	{
++		SwitchStartupBegin("entry map");
+ 		LoadEntryMap();
++		SwitchStartupOk("entry map");
++	}
+ 
++	SwitchStartupBegin("start map");
+ 	if (LaunchInfo.url.empty())
+ 		LoadMap(GetDefaultURL(packages->GetIniValue("system", "URL", "LocalMap")));
+ 	else
+ 		LoadMap(UnrealURL(GetDefaultURL(packages->GetIniValue("system", "URL", "LocalMap")), LaunchInfo.url));
++	SwitchStartupOk("start map");
+ 
++	SwitchStartupBegin("login");
+ 	LoginPlayer();
++	SwitchStartupOk("login");
++
++	// HP2's -LOADGAME=<n> (Load Game in its front end): the save, once the first map is in
++	if (LaunchInfo.IsHarryPotter2() && HP2::LoadGameSave() >= 0)
++		ClientTravel("?load=" + std::to_string(HP2::LoadGameSave()), ETravelType::TRAVEL_Absolute, false);
+ 
+-	auto objprop = GC::Alloc<UObjectProperty>(NameString(), nullptr, ObjectFlags::NoFlags);
+-	auto vecprop = GC::Alloc<UStructProperty>(NameString(), nullptr, ObjectFlags::NoFlags);
+-	auto rotprop = GC::Alloc<UStructProperty>(NameString(), nullptr, ObjectFlags::NoFlags);
++	// Playable builds leave the frame watchdog stopped so Lev_Tut1 is not logging every stall.
+ 
+ 	bool firstCall = true;
+ 
+ 	float currentZoneTimeDilation = 1.0f; // Unreal 227 allows zones to specify their own time dilations
++	static bool firstGameLoop = true;
+ 
+ 	while (!quit)
+ 	{
+@@ -165,22 +191,33 @@ void Engine::Run()
+ 		// Check if there is a request to save the game: save the game if that's the case
+ 		// Check if there is a new map to load (next level, saved game etc.): load it if that's the case
+ 
++		if (firstGameLoop)
++			SwitchStartupBegin("first loop");
++		else
++			SwitchStartupSetStage("game loop");
++
+ 		// Tick everything
+ 		if (LaunchInfo.IsUnreal1_227() && viewport->Actor())
+ 			currentZoneTimeDilation = viewport->Actor()->PlayerReplicationInfo()->PlayerZone()->ZoneTimeDilation();
+ 
++		if (firstGameLoop)
++			SwitchStartupBegin("loop time");
+ 		float realTimeElapsed = CalcTimeElapsed();
+ 		float entryLevelElapsed = EntryLevel ? realTimeElapsed * clamp(EntryLevelInfo->TimeDilation() * currentZoneTimeDilation, 0.0025f, 25.0f) : 0.0f;
+ 		float levelElapsed = realTimeElapsed * clamp(LevelInfo->TimeDilation() * currentZoneTimeDilation, 0.0025f, 25.0f);
++		if (LaunchInfo.IsKnowWonder() && !LaunchInfo.IsHarryPotter1()) // HP1 scales time after BeginModsFrame
++			levelElapsed *= HP1::ModsTimeScale();
+ 
+ 		TotalTime += realTimeElapsed;
+ 
+-		if (EntryLevel && EntryLevel != Level)
+-			EntryLevelInfo->TimeSeconds() += entryLevelElapsed;
+-		if (Level)
+-			LevelInfo->TimeSeconds() += levelElapsed;
+-
+-		Logger::Get()->SetTimeSeconds(LevelInfo->TimeSeconds());
++		if (!LaunchInfo.IsHarryPotter1())
++		{
++			if (EntryLevel && EntryLevel != Level)
++				EntryLevelInfo->TimeSeconds() += entryLevelElapsed;
++			if (Level)
++				LevelInfo->TimeSeconds() += levelElapsed;
++			Logger::Get()->SetTimeSeconds(LevelInfo->TimeSeconds());
++		}
+ 
+ 		// Update the time fields
+ 		std::time_t now = std::time(nullptr);
+@@ -194,6 +231,8 @@ void Engine::Run()
+ 		LevelInfo->Minute() = timedesc->tm_min;
+ 		LevelInfo->Second() = timedesc->tm_sec;
+ 		LevelInfo->Millisecond() = 0; // No timedesc equivalent for LevelInfo->Millisecond()
++		if (firstGameLoop)
++			SwitchStartupOk("loop time");
+ 
+ 		// To do: set these to true if the frame rate is too low
+ 		if (LaunchInfo.ue1Version >= 436)
+@@ -202,41 +241,115 @@ void Engine::Run()
+ 			LevelInfo->bAggressiveLOD() = false;
+ 		}
+ 
++		if (firstGameLoop || SwitchStartupClickTrace())
++			SwitchStartupBegin("loop input");
+ 		UpdateInput(realTimeElapsed);
++		if (firstGameLoop || SwitchStartupClickTrace())
++			SwitchStartupOk("loop input");
++		if (LaunchInfo.IsHarryPotter1())
++		{
++			if (firstGameLoop || SwitchStartupClickTrace())
++				SwitchStartupBegin("hp1 begin mods");
++			HP1::BeginModsFrame(realTimeElapsed);
++			levelElapsed *= HP1::ModsTimeScale();
++			if (firstGameLoop || SwitchStartupClickTrace())
++				SwitchStartupOk("hp1 begin mods");
++		}
+ 
+ 		SetPause(!LevelInfo->Pauser().empty());
+-
+-		// Do NOT pause this Tick event otherwise some messages will stay on screen forever.
+-		CallEvent(console, EventName::Tick, { ExpressionValue::FloatValue(levelElapsed) });
+-
+-		if (EntryLevel && EntryLevel != Level)
+-			EntryLevel->Tick(entryLevelElapsed, m_GamePaused);
+-		Level->Tick(levelElapsed, m_GamePaused);
++		bool transitionPaused = LaunchInfo.IsHarryPotter1() && HP1::ModsWorldPaused();
++		if (transitionPaused)
++			levelElapsed = entryLevelElapsed = 0.0f;
++		int simulationSteps = LaunchInfo.IsHarryPotter1() ? HP1::ModsSimulationSteps(levelElapsed) : 1;
++		float stepElapsed = levelElapsed / simulationSteps;
++		float entryStepElapsed = entryLevelElapsed / simulationSteps;
++		float simulatedElapsed = 0.0f;
++		for (int step = 0; step < simulationSteps; step++)
++		{
++			if (LaunchInfo.IsHarryPotter1())
++			{
++				if (EntryLevel && EntryLevel != Level)
++					EntryLevelInfo->TimeSeconds() += entryStepElapsed;
++				LevelInfo->TimeSeconds() += stepElapsed;
++				Logger::Get()->SetTimeSeconds(LevelInfo->TimeSeconds());
++			}
++			// Console timers, actors and screen fades advance with the same bounded step.
++			if ((firstGameLoop || SwitchStartupClickTrace()) && step == 0)
++				SwitchStartupBegin("console tick");
++			CallEvent(console, EventName::Tick, { ExpressionValue::FloatValue(stepElapsed) });
++			if ((firstGameLoop || SwitchStartupClickTrace()) && step == 0)
++				SwitchStartupOk("console tick");
++			if (step == 0 && LaunchInfo.IsKnowWonder())
++			{
++				if (firstGameLoop || SwitchStartupClickTrace())
++					SwitchStartupBegin("hp1 tick mods");
++				HP1::TickMods(realTimeElapsed);
++				if (firstGameLoop || SwitchStartupClickTrace())
++					SwitchStartupOk("hp1 tick mods");
++			}
++			if (!transitionPaused)
++			{
++				if ((firstGameLoop || SwitchStartupClickTrace()) && step == 0)
++					SwitchStartupBegin("level tick");
++				if (EntryLevel && EntryLevel != Level)
++					EntryLevel->Tick(entryStepElapsed, m_GamePaused);
++				Level->Tick(stepElapsed, m_GamePaused);
++				if ((firstGameLoop || SwitchStartupClickTrace()) && step == 0)
++					SwitchStartupOk("level tick");
++				if (LaunchInfo.IsHarryPotter1())
++					HP1::LogSwitchDiagMenu();
++			}
++			if (LaunchInfo.IsKnowWonder() && viewport->Actor())
++				CallEvent(viewport->Actor(), "ViewFlash", { ExpressionValue::FloatValue(simulationSteps > 1 ? stepElapsed : realTimeElapsed) });
++			simulatedElapsed += stepElapsed;
++			bool accelerating = LaunchInfo.IsHarryPotter1() && HP1::ModsSimulationTick();
++			if (!accelerating || !LevelInfo->NextURL().empty() || !ClientTravelInfo.URL.Map.empty() ||
++				ClientTravelInfo.URL.HasOption("load") || ClientTravelInfo.URL.HasOption("restart") ||
++				SaveGameInfo.SaveGameSlot != DONT_SAVE_GAME || quit)
++				break;
++		}
++		levelElapsed = simulatedElapsed;
++		if (LaunchInfo.IsHarryPotter2() && HP2::TickQueuedSave())
++			continue;
+ 
+ 		if (dxRootWindow)
+ 			dxRootWindow->Tick(levelElapsed); // Should this maybe be realTimeElapsed?
++		if (LaunchInfo.IsHarryPotter1())
++			HP1::LogSwitchDiagMenu();
+ 
+-		// To do: improve CallEvent so parameter passing isn't this painful
+-		UFunction* funcPlayerCalcView = viewport->Actor() ? FindEventFunction(viewport->Actor(), "PlayerCalcView") : nullptr;
+-		if (funcPlayerCalcView)
+-		{
+-			vecprop->Struct = UObject::Cast<UStructProperty>(funcPlayerCalcView->Properties[1])->Struct;
+-			rotprop->Struct = UObject::Cast<UStructProperty>(funcPlayerCalcView->Properties[2])->Struct;
+-			CameraActor = viewport->Actor();
+-			CameraLocation = viewport->Actor()->Location();
+-			CameraRotation = viewport->Actor()->Rotation();
+-			CameraFovAngle = viewport->Actor()->FovAngle();
+-			CallEvent(viewport->Actor(), EventName::PlayerCalcView, {
+-				ExpressionValue::Variable(&CameraActor, objprop),
+-				ExpressionValue::Variable(&CameraLocation, vecprop),
+-				ExpressionValue::Variable(&CameraRotation, rotprop)
+-				});
+-		}
++		if (firstGameLoop || SwitchStartupClickTrace())
++			SwitchStartupBegin("calc view");
++		CalcView();
++		if (firstGameLoop || SwitchStartupClickTrace())
++			SwitchStartupOk("calc view");
+ 
++		if (firstGameLoop || SwitchStartupClickTrace())
++			SwitchStartupBegin("update audio");
+ 		UpdateAudio();
++		if (firstGameLoop || SwitchStartupClickTrace())
++			SwitchStartupOk("update audio");
+ 
+ 		viewport->SetViewportRect(0, 0, engine->window->GetPixelWidth(), engine->window->GetPixelHeight());
++		static bool firstGameFrame = true;
++		if (firstGameFrame)
++			SwitchStartupBegin("first frame");
++		else if (SwitchStartupClickTrace())
++			SwitchStartupBegin("draw game");
+ 		render->DrawGame(levelElapsed);
++		if (!firstGameFrame && SwitchStartupClickTrace())
++			SwitchStartupOk("draw game");
++		if (LaunchInfo.IsHarryPotter1())
++			HP1::LogSwitchDiagMenu();
++		if (firstGameFrame)
++		{
++			SwitchStartupOk("first frame");
++			firstGameFrame = false;
++		}
++		if (firstGameLoop)
++		{
++			SwitchStartupOk("first loop");
++			firstGameLoop = false;
++		}
+ 
+ 		// Save the game if there is a request for it
+ 		if (SaveGameInfo.SaveGameSlot != DONT_SAVE_GAME)
+@@ -250,6 +363,14 @@ void Engine::Run()
+ 		// Check if there is a new map to load
+ 		if (!LevelInfo->NextURL().empty())
+ 		{
++			static std::string loggedNextURL;
++			if (SwitchStartupDiagEnabled() && loggedNextURL != LevelInfo->NextURL())
++			{
++				loggedNextURL = LevelInfo->NextURL();
++				SwitchStartupLog("OK menu travel next=%s", loggedNextURL.c_str());
++			}
++			if (SwitchStartupDiagEnabled() && LevelInfo->NextSwitchCountdown() - levelElapsed <= 0.0f)
++				SwitchStartupBegin("menu travel");
+ 			LevelInfo->NextSwitchCountdown() -= levelElapsed;
+ 			if (LevelInfo->NextSwitchCountdown() <= 0.0f)
+ 			{
+@@ -280,6 +401,14 @@ void Engine::Run()
+ 					LoadMap(UnrealURL(LevelInfo->URL, LevelInfo->NextURL()), {});
+ 					LoginPlayer();
+ 				}
++
++				// KnowWonder's UGameEngine::Tick empties NextURL of the level it has just switched to (HP1 0x103A0900,
++				// HP2 0x103A9910), dropping a travel the new level asked for while it was loading: in HP2's
++				// Ch6WizardCard Harry's SmartStart lies inside the exit back to Grandstaircase_hub
++				if (LaunchInfo.IsKnowWonder())
++					LevelInfo->NextURL() = "";
++				if (SwitchStartupDiagEnabled())
++					SwitchStartupOk("menu travel");
+ 			}
+ 		}
+ 
+@@ -293,6 +422,8 @@ void Engine::Run()
+ 		{
+ 			UnrealURL url(ClientTravelInfo.URL);
+ 			LoadFromSaveFile(url);
++			if (LaunchInfo.IsKnowWonder()) // saves from before the FindRegion fix hold wrong BSP leaves (src/knowwonder/KWSave.cpp)
++				KW::SaveGameLoaded();
+ 			PossessSavedPlayer();
+ 		}
+ 
+@@ -301,9 +432,16 @@ void Engine::Run()
+ 			// To do: need to do something about that travel type and transfering of items
+ 
+ 			UnrealURL url(ClientTravelInfo.URL);
++			if (SwitchStartupDiagEnabled())
++			{
++				SwitchStartupLog("OK menu travel client=%s", url.ToString().c_str());
++				SwitchStartupBegin("menu travel");
++			}
+ 			LogMessage("Client travel to " + url.ToString());
+ 			LoadMap(url, CreateTravelInfo(ClientTravelInfo.TransferItems));
+ 			LoginPlayer();
++			if (SwitchStartupDiagEnabled())
++				SwitchStartupOk("menu travel");
+ 		}
+ 
+ 		if (ClientTravelInfo.TravelToEntryLevel)
+@@ -671,6 +809,8 @@ void Engine::LoadEntryMap()
+ 
+ void Engine::UnloadMap()
+ {
++	if (LaunchInfo.IsHarryPotter1())
++		HP1::ModsLevelChanging();
+ 	if (LevelPackage && LevelPackage != EntryLevelPackage)
+ 		packages->UnloadPackage(LevelPackage);
+ 
+@@ -689,6 +829,9 @@ void Engine::LoadMap(const UnrealURL& url, const std::map<std::string, std::stri
+ {
+ 	ClientTravelInfo.URL.Clear();
+ 
++	if (LaunchInfo.IsKnowWonder() && !url.HasOption("entry")) // the loading screen: fade to black first (src/knowwonder/KWView.cpp)
++		KW::LoadMapFadeOut();
++
+ 	if (Level)
+ 		CallEvent(console, EventName::NotifyLevelChange);
+ 
+@@ -696,11 +839,17 @@ void Engine::LoadMap(const UnrealURL& url, const std::map<std::string, std::stri
+ 	UnloadMap();
+ 
+ 	// Load map objects
++	SwitchStartupLog("BEGIN load map %s", url.Map.c_str());
+ 
+ 	LevelPackage = packages->LoadMap(url.Map);
+ 
+ 	GetLevelInfoObject();
+ 
++	if (LaunchInfo.IsKnowWonder()) // an empty LevelEnterText becomes the URL's map (src/knowwonder/KWSave.cpp)
++		KW::LevelInfoLoaded(LevelInfo, url.Map);
++	if (LaunchInfo.IsKnowWonder()) // the loading screen: Console.DrawLevelInfo (src/knowwonder/KWView.cpp)
++		KW::LoadMapLevelInfo(LevelInfo);
++
+ 	LevelInfo->ComputerName() = "MyComputer";
+ 	LevelInfo->HubStackLevel() = 0; // To do: handle level hubs
+ 	LevelInfo->EngineVersion() = LaunchInfo.gameVersionString + " SE";
+@@ -728,6 +877,9 @@ void Engine::LoadMap(const UnrealURL& url, const std::map<std::string, std::stri
+ 
+ 	LinkActorsToLevel();
+ 
++	if (LaunchInfo.IsHarryPotter2() && !StrTools::equals_ignore_case(fs::path(url.Map).stem().string(), "Entry")) // persistent actors (src/hp2/HP2Persist.cpp)
++		HP2::LoadPersistentActors(url.Map);
++
+ 	// Find the game info class
+ 	UClass* gameInfoClass = packages->FindClass(LevelInfo->URL.GetOption("game"));
+ 	if (!gameInfoClass)
+@@ -762,6 +914,9 @@ void Engine::LoadMap(const UnrealURL& url, const std::map<std::string, std::stri
+ 		auto stringProp = GC::Alloc<UStringProperty>("", nullptr, ObjectFlags::NoFlags);
+ 		std::string error;
+ 
++		// The actors the level was loaded with. Spawned objects are added at the end of the Actors array.
++		size_t loadActorCount = Level->Actors.size();
++
+ 		LevelInfo->bStartup() = true;
+ 		CallEvent(GameInfo, EventName::InitGame, { ExpressionValue::StringValue(options), ExpressionValue::Variable(&error, stringProp) });
+ 		if (!error.empty())
+@@ -770,10 +925,14 @@ void Engine::LoadMap(const UnrealURL& url, const std::map<std::string, std::stri
+ 		// Note: the events may spawn actors. We can't use iterators here.
+ 		// Spawned objects must be initialized twice.
+ 		// DX breaks if SetInitialState isn't called a second time on the spawned inventory after DeusExCarcass.PostBeginPlay finishes.
+-		for (size_t i = 0; i < Level->Actors.size(); i++) { if (Level->Actors[i]) CallEvent(Level->Actors[i], EventName::PreBeginPlay); }
+-		for (size_t i = 0; i < Level->Actors.size(); i++) { if (Level->Actors[i]) CallEvent(Level->Actors[i], EventName::BeginPlay); }
+-		for (size_t i = 0; i < Level->Actors.size(); i++) { if (Level->Actors[i]) CallEvent(Level->Actors[i], EventName::PostBeginPlay); }
+-		for (size_t i = 0; i < Level->Actors.size(); i++) { if (Level->Actors[i]) CallEvent(Level->Actors[i], EventName::SetInitialState); }
++		// KnowWonder's games only run them on the actors the level was loaded with.
++		auto beginPlayCount = [&]() { return engine->LaunchInfo.IsKnowWonder() ? loadActorCount : Level->Actors.size(); };
++		for (size_t i = 0; i < beginPlayCount(); i++) { if (Level->Actors[i]) CallEvent(Level->Actors[i], EventName::PreBeginPlay); }
++		for (size_t i = 0; i < beginPlayCount(); i++) { if (Level->Actors[i]) CallEvent(Level->Actors[i], EventName::BeginPlay); }
++		if (engine->LaunchInfo.IsKnowWonder())
++			KW::SetStartupZones(loadActorCount);
++		for (size_t i = 0; i < beginPlayCount(); i++) { if (Level->Actors[i]) CallEvent(Level->Actors[i], EventName::PostBeginPlay); }
++		for (size_t i = 0; i < beginPlayCount(); i++) { if (Level->Actors[i]) CallEvent(Level->Actors[i], EventName::SetInitialState); }
+ 
+ 		if (engine->LaunchInfo.IsDeusEx())
+ 		{
+@@ -786,6 +945,27 @@ void Engine::LoadMap(const UnrealURL& url, const std::map<std::string, std::stri
+ 
+ 	if (LevelInfo->Game())
+ 		CallEvent(LevelInfo->Game(), "DetailChange", {});
++
++	// SaveGame writes the level package and first calls LoadAll. Doing that here keeps the
++	// remaining export loads on the loading path instead of a 10-15 s stall on the save.
++	if (LevelPackage)
++		LevelPackage->LoadAll();
++
++#if defined(FLIPENDO_SWITCH2)
++	// Spell classes, fly effects, and cast sounds live in HPBase and are otherwise first loaded on the cast frame.
++	if (LaunchInfo.IsHarryPotter1())
++	{
++		try
++		{
++			packages->GetPackage("HPBase")->LoadAll();
++		}
++		catch (...)
++		{
++		}
++	}
++#endif
++
++	SwitchStartupLog("OK load map %s", url.Map.c_str());
+ }
+ 
+ void Engine::LoadFromSaveFile(const UnrealURL& url)
+@@ -807,12 +987,17 @@ void Engine::LoadFromSaveFile(const UnrealURL& url)
+ 	if (!savefilePackage)
+ 		return;
+ 
++	if (LaunchInfo.IsKnowWonder()) // HP1 loads a save as a map: the same loading screen (src/knowwonder/KWView.cpp)
++		KW::LoadMapFadeOut();
++
+ 	audiodev->StopSounds();
+ 	UnloadMap();
+ 
+ 	LevelPackage = savefilePackage;
+ 
+ 	GetLevelInfoObject();
++	if (LaunchInfo.IsKnowWonder())
++		KW::LoadMapLevelInfo(LevelInfo);
+ 
+ 	// Same as LoadMap: these are session/engine identity, not save data, and must be
+ 	// re-established on every load regardless of what the package/save file contains.
+@@ -879,6 +1064,24 @@ void Engine::PossessSavedPlayer()
+ 	viewport->Actor()->Player() = viewport;
+ 	CallEvent(viewport->Actor(), EventName::Possess);
+ 
++	// Same as LoginPlayer: finish export loads before the first gameplay frame.
++	// IMG_2223 is a save load of Lev_Tut1, and PossessSavedPlayer is that path.
++	if (LevelPackage)
++		LevelPackage->LoadAll();
++
++#if defined(FLIPENDO_SWITCH2)
++	if (LaunchInfo.IsHarryPotter1())
++	{
++		try
++		{
++			packages->GetPackage("HPBase")->LoadAll();
++		}
++		catch (...)
++		{
++		}
++	}
++#endif
++
+ 	render->OnMapLoaded();
+ }
+ 
+@@ -889,8 +1092,12 @@ void Engine::SaveGameToSlot(int32_t slotNum, const std::string& saveDescription)
+ 
+ 	// First and foremost ensure the Save folder exists
+ 	const auto saveFolderPath = packages->GetSaveFolderPath();
++	SwitchStartupLog("save folder %s", saveFolderPath.string().c_str());
+ 	if (!fs::exists(saveFolderPath))
++	{
++		SwitchStartupLog("save folder missing, creating");
+ 		fs::create_directory(saveFolderPath);
++	}
+ 
+ 	if (packages->IsDeusEx())
+ 	{
+@@ -924,7 +1131,9 @@ void Engine::SaveGameToSlot(int32_t slotNum, const std::string& saveDescription)
+ 	{
+ 		const std::string saveFileName = "Save" + std::to_string(slotNum) + "." + packages->GetSaveExtension();
+ 		const std::string saveFileFullPath = (saveFolderPath / saveFileName).string();
++		SwitchStartupLog("save write %s", saveFileFullPath.c_str());
+ 		LevelPackage->Save(Level, saveFileFullPath);
++		SwitchStartupLog("save wrote %s", saveFileFullPath.c_str());
+ 
+ 		// The save package is later reloaded by its slot filename ("SaveN"), not by the original
+ 		// map name, so record the real map name here for LoadFromSaveFile() to recover.
+@@ -999,6 +1208,10 @@ void Engine::LoginPlayer()
+ 	// Assign the pawn to the viewport
+ 	viewport->Actor() = pawn;
+ 	viewport->Actor()->Player() = viewport;
++	if (LaunchInfo.IsHarryPotter1())
++		HP1::LevelStartPlayer(pawn, url.Map); // --level: the story flow and what Harry carries in
++	else if (LaunchInfo.IsHarryPotter2())
++		HP2::LevelStartPlayer(pawn, url.Map); // --level: the spells Harry has learned by then
+ 	CallEvent(viewport->Actor(), EventName::Possess);
+ 
+ 	// Transfer travel actors to the new map
+@@ -1006,7 +1219,9 @@ void Engine::LoginPlayer()
+ 	CallEvent(pawn, EventName::TravelPreAccept);
+ 
+ 	Array<UObject*> acceptedObjects;
+-	if (actorActuallySpawned && ClientTravelInfo.TravelType == ETravelType::TRAVEL_Relative)
++	// KnowWonder's maps place the player pawn and Login returns it; their SpawnPlayActor accepts the travel info all the same
++	bool acceptTravel = actorActuallySpawned || LaunchInfo.IsKnowWonder();
++	if (acceptTravel && ClientTravelInfo.TravelType == ETravelType::TRAVEL_Relative)
+ 	{
+ 		std::string playerName = url.GetOption("Name");
+ 		if (playerName.empty())
+@@ -1039,6 +1254,26 @@ void Engine::LoginPlayer()
+ 	CallEvent(pawn, EventName::TravelPostAccept);
+ 	CallEvent(LevelInfo->Game(), EventName::PostLogin, { ExpressionValue::ObjectValue(pawn) });
+ 
++	// HP2's story state screens the map's actors once the player is in
++	if (LaunchInfo.IsHarryPotter2() && !StrTools::equals_ignore_case(fs::path(url.Map).stem().string(), "Entry"))
++		HP2::ScreenActorsByGameState(Level);
++
++	if (LevelPackage)
++		LevelPackage->LoadAll();
++
++#if defined(FLIPENDO_SWITCH2)
++	if (LaunchInfo.IsHarryPotter1())
++	{
++		try
++		{
++			packages->GetPackage("HPBase")->LoadAll();
++		}
++		catch (...)
++		{
++		}
++	}
++#endif
++
+ 	render->OnMapLoaded();
+ }
+ 
+@@ -1061,6 +1296,37 @@ UObject* Engine::FindObject(NameString name, NameString className)
+ 	return nullptr;
+ }
+ 
++// The view the frame is drawn from: the viewport player's PlayerCalcView. Also called before a frame drawn outside the
++// main loop (KnowWonder's save progress frame), as UGameEngine::Draw calls PlayerCalcView for every frame it draws.
++void Engine::CalcView()
++{
++	static UObjectProperty* objprop = GC::Alloc<UObjectProperty>(NameString(), nullptr, ObjectFlags::NoFlags);
++	static UStructProperty* vecprop = GC::Alloc<UStructProperty>(NameString(), nullptr, ObjectFlags::NoFlags);
++	static UStructProperty* rotprop = GC::Alloc<UStructProperty>(NameString(), nullptr, ObjectFlags::NoFlags);
++
++	// To do: improve CallEvent so parameter passing isn't this painful
++	UFunction* funcPlayerCalcView = viewport->Actor() ? FindEventFunction(viewport->Actor(), "PlayerCalcView") : nullptr;
++	if (funcPlayerCalcView)
++	{
++		vecprop->Struct = UObject::Cast<UStructProperty>(funcPlayerCalcView->Properties[1])->Struct;
++		rotprop->Struct = UObject::Cast<UStructProperty>(funcPlayerCalcView->Properties[2])->Struct;
++		CameraActor = viewport->Actor();
++		CameraLocation = viewport->Actor()->Location();
++		CameraRotation = viewport->Actor()->Rotation();
++		CameraFovAngle = viewport->Actor()->FovAngle();
++		CallEvent(viewport->Actor(), EventName::PlayerCalcView, {
++			ExpressionValue::Variable(&CameraActor, objprop),
++			ExpressionValue::Variable(&CameraLocation, vecprop),
++			ExpressionValue::Variable(&CameraRotation, rotprop)
++			});
++		if (LaunchInfo.IsKnowWonder()) // Hor+ field of view, HP1_CAMERA debug override
++		{
++			CameraFovAngle = KW::ViewFovAngle(CameraFovAngle, window->GetPixelWidth(), window->GetPixelHeight());
++			KW::DebugCamera(CameraLocation, CameraRotation);
++		}
++	}
++}
++
+ float Engine::CalcTimeElapsed()
+ {
+ 	using namespace std::chrono;
+@@ -1172,8 +1438,8 @@ std::string Engine::ConsoleCommand(UObject* context, const std::string& commandl
+ 	}*/
+ 	else if (command == "getres")
+ 	{
+-		if (LaunchInfo.IsHarryPotter1()) // FEOptionsPage.IsSupportedResolution is so sad :)
+-			return "1024x768";
++		if (LaunchInfo.IsKnowWonder()) // real modes, the options page's cap lifted (src/knowwonder/KWCanvas.cpp)
++			return KW::AvailableResolutions(window.get());
+ 		return window->GetAvailableResolutions();
+ 	}
+ 	else if (command == "getcolordepths")
+@@ -1187,6 +1453,10 @@ std::string Engine::ConsoleCommand(UObject* context, const std::string& commandl
+ 
+ 		return std::to_string(width) + "x" + std::to_string(height);
+ 	}
++	else if (command == "isfullscreen")
++	{
++		return window->IsFullscreen() ? "True" : "False";
++	}
+ 	else if (command == "getcurrentcolordepth")
+ 	{
+ 		return "32";
+@@ -1223,7 +1493,17 @@ std::string Engine::ConsoleCommand(UObject* context, const std::string& commandl
+ 			{
+ 				ClientTravel(url.ToString(), ETravelType::TRAVEL_Absolute, false);
+ 				return {};
+-			}	
++			}
++		}
++
++		if (LaunchInfo.IsKnowWonder()) // "open saveN.usa" loads a save slot (src/knowwonder/KWSave.cpp)
++		{
++			std::string loadURL = KW::SaveGameLoadURL(url.Map);
++			if (!loadURL.empty())
++			{
++				ClientTravel(loadURL, ETravelType::TRAVEL_Absolute, false);
++				return {};
++			}
+ 		}
+ 
+ 		LogMessage("Couldn't find map " + maparg);
+@@ -1277,6 +1557,14 @@ std::string Engine::ConsoleCommand(UObject* context, const std::string& commandl
+ 			return {};
+ 		}
+ 
++		// HP1 saves at once, like UGameEngine::SaveGame. HPConsole.doLevelSave clears Level.Pauser only
++		// around this call and writes the slot's GameSaveInfo right after it. KW::SaveGame also draws the saving screen.
++		if (LaunchInfo.IsKnowWonder())
++		{
++			KW::SaveGame(slotNum, args.size() == 3 ? args[2] : std::string());
++			return {};
++		}
++
+ 		SaveGameInfo.SaveGameSlot = slotNum;
+ 
+ 		if (args.size() == 3)
+@@ -1328,20 +1616,40 @@ std::string Engine::ConsoleCommand(UObject* context, const std::string& commandl
+ 			}
+ 		}
+ 	}
++	// "SET Input <key> <alias>" takes the REST of the line as the alias, and no alias unbinds the key.
++	// Menus rebind with multi-word aliases ("SET Input W MoveForward | button bBroomPitchUp") and clear with
++	// "SET Input W"; the 4-argument check below dropped both, so a rebind showed in the menu and did nothing.
++	// HP1 writes "Input" capitalised, so the class name is compared ignoring case.
++	else if (command == "set" && args.size() >= 3 && StrTools::equals_ignore_case(ParseClassName(args[1]), "input"))
++	{
++		NameString propertyName = args[2];
++		std::string value;
++		size_t pos = 0;
++		for (int i = 0; i < 3; i++)
++		{
++			pos = commandline.find_first_not_of(" \t", pos);
++			pos = commandline.find_first_of(" \t", pos);
++		}
++		if (pos != std::string::npos)
++		{
++			size_t first = commandline.find_first_not_of(" \t", pos);
++			size_t last = commandline.find_last_not_of(" \t");
++			if (first != std::string::npos)
++				value = commandline.substr(first, last - first + 1);
++		}
++
++		keybindings[propertyName.ToString()] = value;
++		packages->SetIniValue("user", "Engine.Input", propertyName, value);
++		// write it out now (UE1's SET saves config at once); otherwise a crash or kill before a clean exit lost the binding.
++		packages->SaveAllIniFiles();
++		return {};
++	}
+ 	else if (command == "set" && args.size() == 4)
+ 	{
+ 		NameString className = ParseClassName(args[1]);
+ 		NameString propertyName = args[2];
+ 		std::string value = args[3];
+ 
+-		// Special input setting handling
+-		if (className == "input")
+-		{
+-			keybindings[propertyName.ToString()] = value;
+-			packages->SetIniValue("user", "Engine.Input", propertyName, value);
+-			return {};
+-		}
+-
+ 		if (LaunchInfo.IsDeusEx() && className == "inputext")
+ 		{
+ 			// DeusEx version of input handling. How does this differ from the other one?
+@@ -1446,6 +1754,12 @@ std::string Engine::ConsoleCommand(UObject* context, const std::string& commandl
+ 	}
+ 	else
+ 	{
++		if (LaunchInfo.IsKnowWonder() && KW::ViewportCommand(args)) // KnowWonder's UViewport::Exec commands (src/knowwonder/KWSave.cpp)
++			return {};
++		if (LaunchInfo.IsHarryPotter2() && HP2::AudioCommand(args)) // ALAudio.dll's Exec commands (src/hp2/HP2Music.cpp)
++			return {};
++		if (LaunchInfo.IsHarryPotter2() && HP2::SaveCommand(args)) // LOADGAME <n> (src/hp2/HP2Save.cpp)
++			return {};
+ 		if (!ExecCommand(args))
+ 		{
+ 			LogMessage("Unknown command: " + commandline);
+@@ -1455,6 +1769,14 @@ std::string Engine::ConsoleCommand(UObject* context, const std::string& commandl
+ 	return {};
+ }
+ 
++// input alias names are matched ignoring case, as in UE1. HP1's options menu rebinds keys with
++// upper-cased aliases ("SET Input W MOVEFORWARD | BUTTON BBROOMPITCHUP"), which never matched "MoveForward".
++static std::string ToLowerAlias(std::string name)
++{
++	for (char& c : name) c = std::tolower((unsigned char)c);
++	return name;
++}
++
+ Array<std::string> Engine::GetArgs(const std::string& commandline)
+ {
+ 	Array<std::string> args;
+@@ -1486,6 +1808,10 @@ Array<std::string> Engine::GetSubcommands(const std::string& command)
+ 			endpos = command.size();
+ 
+ 		std::string subcommand = command.substr(pos, endpos - pos);
++		// trim, so "MoveForward | Button bX" finds the alias "MoveForward" (HP1's default bindings)
++		size_t first = subcommand.find_first_not_of(" \t");
++		size_t last = subcommand.find_last_not_of(" \t");
++		subcommand = first == std::string::npos ? std::string() : subcommand.substr(first, last - first + 1);
+ 		if (!subcommand.empty())
+ 			subcommands.push_back(subcommand);
+ 		pos = endpos + 1;
+@@ -1498,8 +1824,16 @@ void Engine::LoadEngineSettings()
+ 	if (packages->MissingSESystemIni())
+ 	{
+ 		client->LoadProperties("WinDrv.WindowsClient");
+-		audiodev->LoadProperties("Galaxy.GalaxyAudioSubsystem");
+-		renderdev->LoadProperties("D3DDrv.Direct3DRenderDevice");
++		if (LaunchInfo.IsHarryPotter2()) // HP2 plays through OpenAL (src/hp2/HP2.h)
++		{
++			audiodev->LoadProperties(HP2::AudioIniSection);
++			renderdev->LoadProperties(HP2::RenderIniSection);
++		}
++		else
++		{
++			audiodev->LoadProperties("Galaxy.GalaxyAudioSubsystem");
++			renderdev->LoadProperties("D3DDrv.Direct3DRenderDevice");
++		}
+ 	}
+ 	else
+ 	{
+@@ -1542,7 +1876,7 @@ void Engine::LoadKeybindings()
+ 					std::string aliasCommand = alias.substr(commandStart.size(), pos - commandStart.size());
+ 					std::string aliasName = alias.substr(pos + commandSplit.size(), pos2 - pos - commandSplit.size());
+ 					if (!aliasName.empty() && aliasName != "None")
+-						inputAliases[aliasName] = aliasCommand;
++						inputAliases[ToLowerAlias(aliasName)] = aliasCommand; // alias names ignore case
+ 				}
+ 			}
+ 		}
+@@ -1552,34 +1886,57 @@ void Engine::LoadKeybindings()
+ void Engine::UpdateInput(float timeElapsed)
+ {
+ 	if (timeElapsed <= 0.0f)
++	{
++		if (SwitchStartupClickTrace())
++			SwitchStartupLog("OK loop input skip dt");
+ 		return;
++	}
+ 
++	if (SwitchStartupClickTrace())
++		SwitchStartupBegin("tick window");
+ 	TickWindow();
++	if (SwitchStartupClickTrace())
++		SwitchStartupOk("tick window");
+ 	if (tickDebugger)
+ 		tickDebugger();
+ 
+ 	if (!viewport->Actor())
+ 		return;
+ 
++	if (SwitchStartupClickTrace())
++		SwitchStartupBegin("input bind");
+ 	for (auto& it : activeInputButtons)
+ 		viewport->Actor()->SetBool(it.first, true);
+ 	for (auto& it : activeInputAxes)
+ 	{
+ 		if (it.first == "aMouseX" || it.first == "aMouseY")
+ 		{
+-			viewport->Actor()->SetFloat(it.first, it.second.Value / (timeElapsed * 150.0f));
++			// KnowWonder's engine (HP1 and HP2 Engine.dll) adds Speed * counts * 0.01 for a mouse axis and then scales
++			// every input axis by 20 / DeltaTime: Value (Speed * counts * 16) / (80 * DeltaTime)
++			float scale = LaunchInfo.IsKnowWonder() ? 80.0f : 150.0f;
++			viewport->Actor()->SetFloat(it.first, it.second.Value / (timeElapsed * scale));
+ 		}
+ 		else
+ 		{
+ 			viewport->Actor()->SetFloat(it.first, it.second.Value);
+ 		}
+ 	}
++	if (SwitchStartupClickTrace())
++		SwitchStartupOk("input bind");
+ }
+ 
+ void Engine::OpenWindow()
+ {
+ 	if (!window)
++	{
+ 		window = GameWindow::Create(this);
++		if (LaunchInfo.IsKnowWonder()) // the game's own icon (System/<exe>.ico) instead of SurrealEngine's, when it has one
++		{
++			auto icons = KW::GameIcons(LaunchInfo.gameRootFolder, LaunchInfo.gameExecutableName);
++			if (!icons.empty())
++				window->SetWindowIcon(icons);
++		}
++	}
+ 
+ 	int width = client->StartupFullscreen ? client->FullscreenViewportX : client->WindowedViewportX;
+ 	int height = client->StartupFullscreen ? client->FullscreenViewportY : client->WindowedViewportY;
+@@ -1587,10 +1944,23 @@ void Engine::OpenWindow()
+ 
+ 	std::string versionString = !LaunchInfo.gameVersionString.empty() ? " (v" + LaunchInfo.gameVersionString + ")" : "";
+ 
+-	window->SetWindowTitle(LaunchInfo.gameName + versionString + " - Surreal Engine");
+-	window->SetFrameGeometry(Rect::xywh(0.0, 0.0, width, height));
++	if (LaunchInfo.IsKnowWonder()) // the Flipendo version for bug reports, instead of the game's engine build
++		window->SetWindowTitle(LaunchInfo.gameName + " - Flipendo " + KW::FlipendoVersion());
++	else
++		window->SetWindowTitle(LaunchInfo.gameName + versionString + " - Surreal Engine");
++	// A window placed at (0,0) has its title bar above the top of the screen, where it can't be dragged: center it
++	double x = 0.0, y = 0.0;
++	if (!fullscreen)
++	{
++		Size screen = Widget::GetScreenSize();
++		x = std::max((screen.width - width) / 2.0, 0.0);
++		y = std::max((screen.height - height) / 2.0, 32.0);
++	}
++	window->SetFrameGeometry(Rect::xywh(x, y, width, height));
+ 	viewport->SetViewportRect(0, 0, width, height);
+ 
++	if (LaunchInfo.IsKnowWonder() && KW::ShowWindowInBackground(window.get(), width, height)) // HP1_BACKGROUND debug runs
++		return;
+ 	if (fullscreen)
+ 		window->ShowFullscreen();
+ 	else
+@@ -1612,10 +1982,23 @@ void Engine::TickWindow()
+ 			window->LockCursor();
+ 	}
+ 
++	float mouseSensitivity = 3.0f;
++	bool spellLearning = false;
++	if (UPlayerPawn* pawn = viewport ? viewport->Actor() : nullptr)
++	{
++		mouseSensitivity = pawn->MouseSensitivity();
++		spellLearning = pawn->GetStateName().ToString() == "SpellLearning";
++	}
++	SwitchPadSetInputState(mouseSensitivity, spellLearning);
++
+ 	InputEvent(IK_MouseX, IST_Axis, 0);
+ 	InputEvent(IK_MouseY, IST_Axis, 0);
+ 
++	if (SwitchStartupClickTrace())
++		SwitchStartupBegin("process events");
+ 	GameWindow::ProcessEvents();
++	if (SwitchStartupClickTrace())
++		SwitchStartupOk("process events");
+ 
+ 	if (MouseMoveX != 0 || MouseMoveY != 0)
+ 	{
+@@ -1648,21 +2031,39 @@ void Engine::OnWindowMouseMove(const Point& pos)
+ 	{
+ 		viewport->WindowsMouseX() = (float)(pos.x * window->GetDpiScale());
+ 		viewport->WindowsMouseY() = (float)(pos.y * window->GetDpiScale());
++		if (LaunchInfo.IsKnowWonder()) // into the menu canvas (src/knowwonder/KWCanvas.cpp)
++			KW::MenuMousePosition(viewport->WindowsMouseX(), viewport->WindowsMouseY());
+ 	}
+ }
+ 
+ void Engine::OnWindowMouseDown(const Point& pos, EInputKey key)
+ {
++	const bool trace = SwitchStartupClickTrace() && key == IK_LeftMouse;
++	if (trace)
++		SwitchStartupBegin("mouse down");
++
+ 	if (playingAvi)
++	{
++		if (trace)
++			SwitchStartupOk("mouse down");
+ 		return;
++	}
+ 
+ 	if (engine->dxRootWindow && engine->dxRootWindow->OnWindowMouseDown(pos, key))
+ 	{
+ 		ReleaseAllInput();
++		if (LaunchInfo.IsHarryPotter1())
++			HP1::LogSwitchDiagMenu();
++		if (trace)
++			SwitchStartupOk("mouse down");
+ 		return;
+ 	}
+ 
+ 	InputEvent(key, IST_Press);
++	if (LaunchInfo.IsHarryPotter1())
++		HP1::LogSwitchDiagMenu();
++	if (trace)
++		SwitchStartupOk("mouse down");
+ }
+ 
+ void Engine::OnWindowMouseDoubleclick(const Point& pos, EInputKey key)
+@@ -1681,16 +2082,32 @@ void Engine::OnWindowMouseDoubleclick(const Point& pos, EInputKey key)
+ 
+ void Engine::OnWindowMouseUp(const Point& pos, EInputKey key)
+ {
++	const bool trace = SwitchStartupClickTrace() && key == IK_LeftMouse;
++	if (trace)
++		SwitchStartupBegin("mouse up");
++
+ 	if (playingAvi)
++	{
++		if (trace)
++			SwitchStartupOk("mouse up");
+ 		return;
++	}
+ 
+ 	if (engine->dxRootWindow && engine->dxRootWindow->OnWindowMouseUp(pos, key))
+ 	{
+ 		ReleaseAllInput();
++		if (LaunchInfo.IsHarryPotter1())
++			HP1::LogSwitchDiagMenu();
++		if (trace)
++			SwitchStartupOk("mouse up");
+ 		return;
+ 	}
+ 
+ 	InputEvent(key, IST_Release);
++	if (LaunchInfo.IsHarryPotter1())
++		HP1::LogSwitchDiagMenu();
++	if (trace)
++		SwitchStartupOk("mouse up");
+ }
+ 
+ void Engine::OnWindowMouseWheel(const Point& pos, EInputKey key)
+@@ -1736,34 +2153,75 @@ void Engine::OnWindowKeyChar(std::string chars)
+ 
+ void Engine::OnWindowKeyDown(EInputKey key)
+ {
++	const bool trace = SwitchStartupClickTrace();
++	if (trace)
++		SwitchStartupLog("BEGIN root key down key=%d", (int)key);
++
++	if (LaunchInfo.IsHarryPotter1() && HP1::ModsKeyDown((int)key))
++	{
++		if (trace)
++			SwitchStartupLog("OK root key down key=%d", (int)key);
++		return;
++	}
++
+ 	if (playingAvi)
+ 	{
+ 		if (key == EInputKey::IK_Escape)
+ 			skipAvi = true;
++		if (trace)
++			SwitchStartupLog("OK root key down key=%d", (int)key);
+ 		return;
+ 	}
+ 
+ 	if (engine->dxRootWindow && engine->dxRootWindow->OnWindowKeyDown(key))
+ 	{
+ 		ReleaseAllInput();
++		if (trace)
++			SwitchStartupLog("OK root key down key=%d", (int)key);
+ 		return;
+ 	}
+ 
+ 	InputEvent(key, IST_Press);
++	if (trace)
++		SwitchStartupLog("OK root key down key=%d", (int)key);
+ }
+ 
+ void Engine::OnWindowKeyUp(EInputKey key)
+ {
++	const bool trace = SwitchStartupClickTrace();
++	if (trace)
++		SwitchStartupLog("BEGIN root key up key=%d", (int)key);
++	if (key == IK_LeftMouse && SwitchStartupClickTrace())
++	{
++		SwitchStartupLog("OK root key up state avi=%d root=%d",
++			playingAvi ? 1 : 0, engine->dxRootWindow ? 1 : 0);
++		SwitchStartupBegin("root key call");
++	}
++
+ 	if (playingAvi)
++	{
++		if (trace)
++			SwitchStartupLog("OK root key up key=%d", (int)key);
+ 		return;
++	}
+ 
+ 	if (engine->dxRootWindow && engine->dxRootWindow->OnWindowKeyUp(key))
+ 	{
+ 		ReleaseAllInput();
++		if (trace)
++			SwitchStartupLog("OK root key up key=%d", (int)key);
++		if (key == IK_LeftMouse && SwitchStartupClickTrace())
++			SwitchStartupOk("root key call");
+ 		return;
+ 	}
+ 
++	if (key == IK_LeftMouse && SwitchStartupClickTrace())
++		SwitchStartupLog("OK root key call skip root=%d", engine->dxRootWindow ? 1 : 0);
+ 	InputEvent(key, IST_Release);
++	if (trace)
++		SwitchStartupLog("OK root key up key=%d", (int)key);
++	if (key == IK_LeftMouse && SwitchStartupClickTrace())
++		SwitchStartupOk("root key call");
+ }
+ 
+ void Engine::OnWindowGeometryChanged()
+@@ -1836,12 +2294,98 @@ void Engine::ReleaseAllInput()
+ 	}
+ }
+ 
++static bool g_hp1ReleaseScriptTrace = false;
++static int g_hp1ReleaseScriptTraceCount = 0;
++
++static void Hp1ReleaseScriptTrace(UFunction* func, UObject* instance, const ArrayView<ExpressionValue>& args)
++{
++	if (!g_hp1ReleaseScriptTrace || !func || g_hp1ReleaseScriptTraceCount >= 64)
++		return;
++	++g_hp1ReleaseScriptTraceCount;
++
++	std::string owner = (func->StructParent) ? func->StructParent->Name.ToString() : "-";
++	std::string cls = (instance && instance->Class) ? instance->Class->Name.ToString() : "-";
++	std::string name = func->Name.ToString();
++	int msg = -1;
++	if (func->Name == "WindowEvent" && args.size() > 0)
++		msg = (int)args[0].ToByte();
++	SwitchStartupLog("BEGIN script %s.%s on %s msg=%d", owner.c_str(), name.c_str(), cls.c_str(), msg);
++}
++
++static void ArmHp1ReleaseScriptTrace()
++{
++	static bool armed = false;
++	if (!armed)
++	{
++		armed = true;
++		static const char* names[] = {
++			"KeyEvent", "WindowEvent", "MessageClients", "LMouseDown", "LMouseUp",
++			"Click", "Notify", "ChangePageNamed", "ChangePage", "PlaySound"
++		};
++		for (const char* name : names)
++			Frame::AddTrace(name, Hp1ReleaseScriptTrace);
++	}
++	g_hp1ReleaseScriptTraceCount = 0;
++	g_hp1ReleaseScriptTrace = true;
++}
++
+ void Engine::InputEvent(EInputKey key, EInputType type, int delta)
+ {
++	const bool trace = key == IK_LeftMouse && type == IST_Release && SwitchStartupClickTrace();
++	if (trace)
++	{
++		SwitchStartupLog("OK input event state run=%d avi=%d console=%d",
++			Frame::RunState == FrameRunState::Running ? 1 : 0,
++			playingAvi ? 1 : 0,
++			console ? 1 : 0);
++		SwitchStartupBegin("console key event");
++	}
++
+ 	if (Frame::RunState != FrameRunState::Running || playingAvi)
++	{
++		if (trace)
++			SwitchStartupOk("console key event");
++		return;
++	}
++
++	if (LaunchInfo.IsHarryPotter2()) // Delete in debug mode: the special pause (src/hp2/HP2Tick.cpp)
++		HP2::InputEvent(key, type);
++
++	if (!console)
++	{
++		if (trace)
++			SwitchStartupLog("OK console key event skip console=0");
+ 		return;
++	}
++
++	if (trace)
++	{
++		UFunction* func = FindEventFunction(console, "KeyEvent");
++		UObject* root = KW::ObjectProperty(console, "Root");
++		UObject* menuBook = KW::ObjectProperty(console, "menuBook");
++		std::string cls = console->Class ? console->Class->Name.ToString() : "-";
++		std::string state = console->GetStateName().IsNone() ? "-" : console->GetStateName().ToString();
++		std::string owner = (func && func->StructParent) ? func->StructParent->Name.ToString() : "-";
++		SwitchStartupLog("OK console key event target class=%s state=%s func=%s root=%d book=%d",
++			cls.c_str(), state.c_str(), owner.c_str(), root ? 1 : 0, menuBook ? 1 : 0);
++		ArmHp1ReleaseScriptTrace();
++	}
+ 
+-	bool handled = CallEvent(console, EventName::KeyEvent, { ExpressionValue::ByteValue(key), ExpressionValue::ByteValue(type), ExpressionValue::FloatValue((float)delta) }).ToBool();
++	bool handled = false;
++	try
++	{
++		handled = CallEvent(console, EventName::KeyEvent, { ExpressionValue::ByteValue(key), ExpressionValue::ByteValue(type), ExpressionValue::FloatValue((float)delta) }).ToBool();
++	}
++	catch (const std::exception& e)
++	{
++		g_hp1ReleaseScriptTrace = false;
++		if (trace)
++			SwitchStartupFail("console key event", e.what());
++		throw;
++	}
++	g_hp1ReleaseScriptTrace = false;
++	if (trace)
++		SwitchStartupLog("OK console key event handled=%d", handled ? 1 : 0);
+ 	
+ 	if (!handled)
+ 	{
+@@ -1854,7 +2398,7 @@ void Engine::InputEvent(EInputKey key, EInputType type, int delta)
+ 
+ 			for (const std::string& command : GetSubcommands(keybindings[keynames[key]]))
+ 			{
+-				auto it = inputAliases.find(command);
++				auto it = inputAliases.find(ToLowerAlias(command)); // HP1's options menu writes aliases in upper case
+ 				if (it != inputAliases.end())
+ 				{
+ 					InputCommand(it->second, key, delta);
+@@ -1896,6 +2440,8 @@ void Engine::InputEvent(EInputKey key, EInputType type, int delta)
+ 			}
+ 		}
+ 	}
++	if (trace)
++		SwitchStartupOk("input event");
+ }
+ 
+ bool Engine::ExecCommand(const Array<std::string>& args)
+diff --git a/SurrealEngine/Engine.h b/SurrealEngine/Engine.h
+index 11b9d977..f4f57715 100644
+--- a/SurrealEngine/Engine.h
++++ b/SurrealEngine/Engine.h
+@@ -102,6 +102,8 @@ public:
+ 
+ 	void UpdateAudio();
+ 
++	void CalcView();
++
+ 	void OpenWindow();
+ 	void CloseWindow();
+ 	void TickWindow();
+
+diff --git a/SurrealEngine/Native/NActor.cpp b/SurrealEngine/Native/NActor.cpp
+index 44f04e38..3071dc35 100644
+--- a/SurrealEngine/Native/NActor.cpp
++++ b/SurrealEngine/Native/NActor.cpp
+@@ -142,7 +142,7 @@ void NActor::RegisterFunctions()
+ 		RegisterVMNativeFunc_4("Actor", "PlayBlendAnim", &NActor::PlayBlendAnim, 1010);
+ 		RegisterVMNativeFunc_3("Actor", "TweenBlendAnim", &NActor::TweenBlendAnim, 1012);
+ 	}
+-	if (engine->LaunchInfo.IsHarryPotter1())
++	if (engine->LaunchInfo.IsHarryPotter1() || engine->LaunchInfo.IsHarryPotter2())
+ 	{
+ 		RegisterVMNativeFunc_5("Actor", "PlayAnim", &NActor::PlayAnim_HP, 259);
+ 		RegisterVMNativeFunc_6("Actor", "LoopAnim", &NActor::LoopAnim_HP, 260);
+@@ -656,7 +656,7 @@ void NActor::SetTimer(UObject* Self, float NewTimerRate, bool bLoop)
+ void NActor::Sleep(UObject* Self, float Seconds)
+ {
+ 	UActor* SelfActor = UObject::Cast<UActor>(Self);
+-	SelfActor->SleepTimeLeft = Seconds;
++	SelfActor->LatentFloat() = Seconds; // the remaining time is a script property, so it is saved with the actor
+ 	if (Self->StateFrame)
+ 		Self->StateFrame->SetLatentState(LatentRunState::Sleep);
+ }
+@@ -727,7 +727,7 @@ void NActor::VisibleActors(UObject* Self, UObject* BaseClass, UObject*& Actor, s
+ 	UActor* SelfActor = UObject::Cast<UActor>(Self);
+ 	Frame::CreatedIterator = std::make_unique<VisibleActorsIterator>(
+ 		SelfActor, BaseClass, &Actor,
+-		Radius ? *Radius : SelfActor->CollisionRadius(),
++		Radius ? *Radius : 0.0f, // no radius: no distance limit (HP1's ExtendTarget relies on it)
+ 		Loc ? *Loc : SelfActor->Location());
+ }
+ 
+
+diff --git a/SurrealEngine/Native/NPawn.cpp b/SurrealEngine/Native/NPawn.cpp
+index 62f26ede..49650fa4 100644
+--- a/SurrealEngine/Native/NPawn.cpp
++++ b/SurrealEngine/Native/NPawn.cpp
+@@ -242,7 +242,9 @@ void NPawn::RemovePawn(UObject* Self)
+ void NPawn::StopWaiting(UObject* Self)
+ {
+ 	UPawn* SelfPawn = UObject::Cast<UPawn>(Self);
+-	SelfPawn->SleepTimeLeft = 0.0f;
++	// only ends a Sleep (LatentFloat is also WaitForLanding's timer); the next poll wakes it
++	if (SelfPawn->StateFrame && SelfPawn->StateFrame->GetLatentState() == LatentRunState::Sleep)
++		SelfPawn->LatentFloat() = -1.0f;
+ }
+ 
+ void NPawn::StrafeFacing(UObject* Self, const vec3& NewDestination, UObject* NewTarget)
+
+diff --git a/SurrealEngine/Native/NPlayerPawn.cpp b/SurrealEngine/Native/NPlayerPawn.cpp
+index 287956c1..27898722 100644
+--- a/SurrealEngine/Native/NPlayerPawn.cpp
++++ b/SurrealEngine/Native/NPlayerPawn.cpp
+@@ -40,6 +40,8 @@ void NPlayerPawn::ClientTravel(UObject* Self, const std::string& URL, uint8_t Tr
+ {
+ 	if (engine->LaunchInfo.IsDeusEx())
+ 		CallEvent(Self, "PreTravel", {});
++	if (engine->LaunchInfo.IsKnowWonder() && UObject::Cast<UPlayerPawn>(Self)->Player()) // execClientTravel raises PreClientTravel
++		CallEvent(Self, "PreClientTravel", {});
+ 	engine->ClientTravel(URL, static_cast<ETravelType>(TravelType), bItems);
+ }
+ 
+
+diff --git a/SurrealEngine/Package/PackageManager.cpp b/SurrealEngine/Package/PackageManager.cpp
+index 333a3135..0da7547a 100644
+--- a/SurrealEngine/Package/PackageManager.cpp
++++ b/SurrealEngine/Package/PackageManager.cpp
+@@ -6,6 +6,7 @@
+ #include "IniFile.h"
+ #include "PackageWriter.h"
+ #include "Utils/File.h"
++#include "Utils/Logger.h" // missing data messages
+ #include "Utils/StrTools.h"
+ #include "VM/NativeFunc.h"
+ #include "Packages/ConSys/UConAudioList.h"
+@@ -38,6 +39,7 @@
+ #include "Packages/ConSys/Events/UConEventSetFlag.h"
+ #include "Packages/ConSys/Events/UConEventSpeech.h"
+ #include "Packages/ConSys/Events/UConEventTrade.h"
++#include "KW.h"
+ #include "Packages/ConSys/Events/UConEventTransferObject.h"
+ #include "Packages/ConSys/Events/UConEventTrigger.h"
+ #include "Packages/ConSys/History/UConHistory.h"
+@@ -313,7 +315,11 @@
+ PackageManager::PackageManager(const GameLaunchInfo& launchInfo) : launchInfo(launchInfo)
+ {
+ 	gameRootFolderPath = fs::path(launchInfo.gameRootFolder);
+-	gameSystemFolderPath = gameRootFolderPath / "System";
++	gameSystemFolderPath = File::find_ignoring_case(gameRootFolderPath / "System");
++	gameWritableSystemFolderPath = gameSystemFolderPath;
++	// HP1/HP2 installed under Program Files: ini files and saves go to the player's own folder, or every save fails
++	if (launchInfo.IsKnowWonder())
++		gameWritableSystemFolderPath = KW::WritableSystemFolder(gameRootFolderPath, gameSystemFolderPath);
+ 
+ 	RegisterNativeClasses();
+ 	CreateTransientPackage();
+@@ -339,7 +345,7 @@ void PackageManager::CreateTransientPackage()
+ 	packages["Transient"].set(GC::Alloc<Package>(this, "Transient", ""));
+ }
+ 
+-Package* PackageManager::GetPackage(const NameString& name)
++Package* PackageManager::GetPackage(const NameString& name, const NameString& neededBy)
+ {
+ 	auto& package = packages[name];
+ 	if (package)
+@@ -352,12 +358,26 @@ Package* PackageManager::GetPackage(const NameString& name)
+ 	}
+ 	else
+ 	{
+-		Exception::Throw("Could not find package " + name.ToString());
++		// say who needs the package and where it was looked for (missing or misplaced game data)
++		Exception::Throw(MissingPackageMessage(name, neededBy));
+ 	}
+ 
+ 	return package.get();
+ }
+ 
++// the message for a package that isn't in any [Core.System] Paths folder
++std::string PackageManager::MissingPackageMessage(const NameString& name, const NameString& neededBy) const
++{
++	std::string text = "Could not find package '" + name.ToString() + "'";
++	if (!neededBy.IsNone())
++		text += " (needed by package '" + neededBy.ToString() + "')";
++	text += ".\nPackages are looked up by name in the folders listed as Paths= under [Core.System] in the game's ini:\n";
++	for (const auto& [entry, folder] : searchPaths)
++		text += "  " + folder + "   (Paths=" + entry + ")" + (fs::exists(folder) ? "" : "   <- folder does not exist") + "\n";
++	text += "Check that the game is fully installed in " + gameRootFolderPath.string() + " (System, Maps, Textures, Sounds, Music).";
++	return text;
++}
++
+ Package* PackageManager::LoadMap(const std::string& path)
+ {
+ 	const auto mapPath = convert_path_separators(path);
+@@ -395,6 +415,21 @@ Package* PackageManager::LoadMap(const std::string& path)
+ 	if (!absolute_path.has_extension())
+ 		absolute_path.replace_extension(GetMapExtension());
+ 
++	// a missing map gets a message that says where it was looked for instead of "Could not open"
++	if (!fs::exists(absolute_path))
++	{
++		std::string text = "Could not find map '" + mapFilename.string() + "'. Looked in:";
++		bool listed = false;
++		for (auto& folder : mapFolders)
++		{
++			text += "\n  " + folder;
++			listed = listed || fs::path(folder) == absolute_path.parent_path();
++		}
++		if (!listed)
++			text += "\n  " + absolute_path.parent_path().string();
++		Exception::Throw(text);
++	}
++
+ 	return GC::Alloc<Package>(this, mapFilename.stem().string(), absolute_path.string());
+ }
+ 
+@@ -462,25 +497,42 @@ void PackageManager::ScanFolder(const std::string& packagedir, const std::string
+ 		else
+ 			langSearchExt = fs::path("." + languageExtension + "_" + searchExt.string());
+ 
++		// A package can exist only as its language file (HP2 ships Sounds/AllDialog.USA_uax and no AllDialog.uax), and
++		// the extension's case can differ from the ini's (Linux file names are case-sensitive).
++		std::map<NameString, fs::path> plainFiles, langFiles;
++		Array<NameString> order;
+ 		for (const auto& dir_entry: fs::directory_iterator{packageDirPath})
++		{
++			if (!dir_entry.is_regular_file())
++				continue;
++			std::string ext = dir_entry.path().extension().string();
++			bool plain = StrTools::equals_ignore_case(ext, searchExt.string());
++			bool lang = StrTools::equals_ignore_case(ext, langSearchExt.string());
++			if (!plain && !lang)
++				continue;
++			// dir_entry's path already starts with packageDirPath
++			NameString fileNameString(dir_entry.path().stem().string());
++			if (plainFiles.find(fileNameString) == plainFiles.end() && langFiles.find(fileNameString) == langFiles.end())
++				order.push_back(fileNameString);
++			(plain ? plainFiles : langFiles)[fileNameString] = dir_entry.path();
++		}
++
++		// KnowWonder's appFindPackageFile tries <name>.<Language>_<ext> first and then <name>.<ext>, but with Language
++		// int only the plain file (HP1's AllDialog.uax, not the smaller AllDialog.int_uax next to it).
++		bool preferLanguage = !launchInfo.IsKnowWonder() || !StrTools::equals_ignore_case(languageExtension, "int");
++		for (const NameString& fileNameString : order)
+ 		{
+ 			// Do not add the package again if it exists
+ 			// This is useful for example when you have HD textures installed in a different folder
+ 			// And you wish to load them instead of the original ones
+-			if (dir_entry.is_regular_file() && dir_entry.path().extension() == searchExt)
+-			{
+-				NameString fileNameString(dir_entry.path().stem().string());
+-				auto it = packageFilenames.find(fileNameString);
+-				if (it == packageFilenames.end())
+-				{
+-					auto langPath = dir_entry.path().parent_path() / (dir_entry.path().stem().string() + langSearchExt.string());
+-					if (fs::exists(langPath) && fs::is_regular_file(langPath))
+-						// Prioritize the language specific file
+-						packageFilenames[fileNameString] = (packageDirPath / langPath).string();
+-					else
+-						packageFilenames[fileNameString] = (packageDirPath / dir_entry.path().filename()).string();
+-				}
+-			}
++			if (packageFilenames.find(fileNameString) != packageFilenames.end())
++				continue;
++			auto plainIt = plainFiles.find(fileNameString);
++			auto langIt = langFiles.find(fileNameString);
++			if (langIt != langFiles.end() && (preferLanguage || plainIt == plainFiles.end()))
++				packageFilenames[fileNameString] = langIt->second.string();
++			else if (plainIt != plainFiles.end())
++				packageFilenames[fileNameString] = plainIt->second.string();
+ 		}
+ 	}
+ }
+@@ -504,7 +556,7 @@ void PackageManager::ScanPaths()
+ 
+ 	// Handle SavePath and CachePath
+ 	const auto savePath = convert_path_separators(GetIniValue("System", "Core.System", "SavePath"));
+-	gameSaveFolderPath = (gameSystemFolderPath / savePath).lexically_normal();
++	gameSaveFolderPath = (gameWritableSystemFolderPath / savePath).lexically_normal();
+ 
+ 	const auto cachePath = convert_path_separators(GetIniValue("System", "Core.System", "CachePath"));
+ 	gameCacheFolderPath = (gameSystemFolderPath / cachePath).lexically_normal();
+@@ -536,7 +588,12 @@ void PackageManager::ScanPaths()
+ 		auto filename = currentPath.filename();
+ 
+ 		// Calculate the final, absolute path
+-		auto finalPath = (gameSystemFolderPath / currentPath).lexically_normal().parent_path();
++		auto finalPath = File::find_ignoring_case((gameSystemFolderPath / currentPath).lexically_normal().parent_path());
++
++		// remember the search folders for missing data messages, and report missing ones right away
++		searchPaths.push_back({ currentPathStr, finalPath.string() });
++		if (!fs::exists(finalPath))
++			LogMessage("Game data folder missing: " + finalPath.string() + " (Paths=" + currentPathStr + " in [Core.System])");
+ 
+ 		// Add map folders in a separate list, so ScanForMaps() can use them
+ 		if (filename.string() == "*." + GetMapExtension())
+@@ -636,7 +693,14 @@ std::shared_ptr<PackageStream> PackageManager::GetStream(Package* package)
+ 	s.Stream = std::make_shared<PackageStream>(package, File::open_existing(package->GetPackageFilePath()));
+ 	openStreams.push_front(s);
+ 
+-	if (numStreams == 10)
++	// Switch play hitches when a newly seen surface or spell sound reopens a package that the
++	// 10-stream cache just closed. Keep a larger working set so those reads stay open.
++#if defined(FLIPENDO_SWITCH2)
++	const int maxOpenStreams = 128;
++#else
++	const int maxOpenStreams = 10;
++#endif
++	if (numStreams == maxOpenStreams)
+ 		openStreams.pop_back();
+ 
+ 	return openStreams.front().Stream;
+@@ -819,10 +883,10 @@ void PackageManager::SaveAllIniFiles()
+ 		if (iniFile.first == launchInfo.gameExecutableName || iniFile.first == "System")
+ 		{
+ 			const std::string engineIniName = "SE-" + iniFile.first.ToString() + ".ini";
+-			iniFile.second->UpdateIfExists((gameSystemFolderPath / engineIniName).string());
++			iniFile.second->UpdateIfExists((gameWritableSystemFolderPath / engineIniName).string());
+ 		}
+ 		else if (iniFile.first == "User")
+-			iniFile.second->UpdateIfExists((gameSystemFolderPath / "SE-User.ini").string());
++			iniFile.second->UpdateIfExists((gameWritableSystemFolderPath / "SE-User.ini").string());
+ 		else
+ 			iniFile.second->UpdateFile();
+ 	}
+@@ -847,30 +911,35 @@ void PackageManager::LoadEngineIniFiles()
+ 	std::string systemIniFileName = "SE-" + systemIniName + ".ini";
+ 	std::string userIniName = "SE-User.ini";
+ 
+-	if ( !File::try_open_existing((gameSystemFolderPath / systemIniFileName).string()) )
++	// The SE- files are read from where they are written (GetWritableSystemFolderPath), the game's own from System
++	fs::path systemIniPath = File::find_ignoring_case(gameWritableSystemFolderPath / systemIniFileName);
++	if ( !File::try_open_existing(systemIniPath.string()) )
+ 	{
+ 		missing_se_system_ini = true;
+ 		systemIniFileName = systemIniFileName.substr(3); // Trim off the "SE-" part
+-		if (!File::try_open_existing((gameSystemFolderPath / systemIniFileName).string()))
+-			systemIniFileName = "Default.ini"; // use the default ini as a last resort
++		systemIniPath = File::find_ignoring_case(gameSystemFolderPath / systemIniFileName);
++		if (!File::try_open_existing(systemIniPath.string()))
++			systemIniPath = File::find_ignoring_case(gameSystemFolderPath / "Default.ini"); // use the default ini as a last resort
+ 	}
+ 
+ 	// Also load Default.ini, so that we can reset values.
+-	defaultIniFile = std::make_unique<IniFile>((gameSystemFolderPath / "Default.ini").string());
++	defaultIniFile = std::make_unique<IniFile>(File::find_ignoring_case(gameSystemFolderPath / "Default.ini").string());
+ 
+-	iniFiles[systemIniName] = std::make_unique<IniFile>((gameSystemFolderPath / systemIniFileName).string());
++	iniFiles[systemIniName] = std::make_unique<IniFile>(systemIniPath.string());
+ 
+ 	if (launchInfo.ue1Version > 219)
+ 	{
+-		if (!File::try_open_existing((gameSystemFolderPath / userIniName).string()))
++		fs::path userIniPath = File::find_ignoring_case(gameWritableSystemFolderPath / userIniName);
++		if (!File::try_open_existing(userIniPath.string()))
+ 		{
+ 			userIniName = userIniName.substr(3); // Trim off the "SE-" part
+-			if (!File::try_open_existing((gameSystemFolderPath / userIniName).string()))
+-				userIniName = "DefUser.ini";
++			userIniPath = File::find_ignoring_case(gameSystemFolderPath / userIniName);
++			if (!File::try_open_existing(userIniPath.string()))
++				userIniPath = File::find_ignoring_case(gameSystemFolderPath / "DefUser.ini");
+ 		}
+ 
+-		iniFiles["User"] = std::make_unique<IniFile>((gameSystemFolderPath / userIniName).string());
+-		defaultUserFile = std::make_unique<IniFile>((gameSystemFolderPath / "DefUser.ini").string());
++		iniFiles["User"] = std::make_unique<IniFile>(userIniPath.string());
++		defaultUserFile = std::make_unique<IniFile>(File::find_ignoring_case(gameSystemFolderPath / "DefUser.ini").string());
+ 	}
+ }
+ 
+@@ -994,8 +1063,9 @@ std::string PackageManager::Localize(NameString packageName, const NameString& s
+ 	{
+ 		try
+ 		{
+-			auto localizedFileName = fs::path(packageName.ToString() + "." + languageExtension);
+-			auto intFileName = fs::path(packageName.ToString() + ".int");
++			// The name can hold a folder written the Windows way (HP2's cutscene scripts: "Cutscenes\\00001PrivetIntro")
++			auto localizedFileName = convert_path_separators(packageName.ToString() + "." + languageExtension);
++			auto intFileName = convert_path_separators(packageName.ToString() + ".int");
+ 
+ 			if (IsUnreal1_227k() || (IsUnrealTournament_469() && launchInfo.gameSubVersion >= 4))
+ 			{
+@@ -1012,11 +1082,12 @@ std::string PackageManager::Localize(NameString packageName, const NameString& s
+ 			if (!intFile)
+ 			{
+ 				// Check the System path
+-				if (fs::exists(gameSystemFolderPath / localizedFileName) && !fs::is_directory(gameSystemFolderPath / localizedFileName))
+-					intFile = std::make_shared<IniFile>((gameSystemFolderPath / localizedFileName).string());
++				const auto localizedPath = File::find_ignoring_case(gameSystemFolderPath / localizedFileName);
++				if (fs::exists(localizedPath) && !fs::is_directory(localizedPath))
++					intFile = std::make_shared<IniFile>(localizedPath.string());
+ 				else
+ 					// Try the global localization
+-					intFile = std::make_shared<IniFile>((gameSystemFolderPath / intFileName).string());
++					intFile = std::make_shared<IniFile>(File::find_ignoring_case(gameSystemFolderPath / intFileName).string());
+ 			}
+ 		}
+ 		catch (...)
+@@ -1182,6 +1253,9 @@ void PackageManager::RegisterFunctions()
+ 	{
+ 		NRMusicPlayer::RegisterFunctions();
+ 	}
++
++	if (launchInfo.IsKnowWonder()) // HP1 natives (src/hp1/), overriding upstream stubs
++		KW::RegisterNatives();
+ }
+ 
+ void PackageManager::RegisterNativeClasses()
+
+diff --git a/SurrealEngine/Package/PackageManager.h b/SurrealEngine/Package/PackageManager.h
+index c5c5543b..b7c1626b 100644
+--- a/SurrealEngine/Package/PackageManager.h
++++ b/SurrealEngine/Package/PackageManager.h
+@@ -44,13 +44,19 @@ public:
+ 	bool IsCliveBarkersUndying() const { return launchInfo.IsCliveBarkersUndying(); }
+ 	bool IsKlingonHonorGuard() const  { return launchInfo.IsKlingonHonorGuard(); }
+ 	bool IsRune() const { return launchInfo.IsRune(); }
++	bool IsHarryPotter2() const { return launchInfo.IsHarryPotter2(); }
+ 
+ 	fs::path GetRootFolderPath() const { return gameRootFolderPath; }
+ 	fs::path GetSystemFolderPath() const { return gameSystemFolderPath; }
++	// Where the SE-*.ini files are written and SavePath starts: the System folder, or for HP1/HP2 a folder of the
++	// player's own when the game folder can't be written (KW::WritableSystemFolder)
++	fs::path GetWritableSystemFolderPath() const { return gameWritableSystemFolderPath; }
+ 	fs::path GetSaveFolderPath() const { return gameSaveFolderPath; }
++	void SetSaveFolderPath(const fs::path& path) { gameSaveFolderPath = path; }
+ 	fs::path GetCacheFolderPath() const { return gameCacheFolderPath; }
+ 
+-	Package* GetPackage(const NameString& name);
++	// neededBy names the package that imports it, for the "could not find package" message
++	Package* GetPackage(const NameString& name, const NameString& neededBy = {});
+ 	Array<NameString> GetPackageNames() const;
+ 	Package* GetSaveInfoPackage(const NameString& saveFolderName);
+ 	void RemoveSaveInfoPackage(const NameString& saveFolderName);
+@@ -90,6 +96,7 @@ public:
+ 	std::string Localize(NameString packageName, const NameString& sectionName, const NameString& keyName, const int index = 0);
+ 
+ 	Array<IntObject>& GetIntObjects(const NameString& metaclass);
++	const std::string& GetLanguage() const { return languageExtension; }
+ 	const Array<std::string>& GetMaps() const { return maps; }
+ 
+ 	bool MissingSESystemIni() const { return missing_se_system_ini; }
+@@ -143,11 +150,15 @@ private:
+ 	std::unique_ptr<IniFile> defaultUserFile; // Holds DefUser.ini
+ 
+ 	Array<std::string> mapFolders;
++	// every [Core.System] Paths entry and the folder it resolved to (for missing data messages)
++	Array<std::pair<std::string, std::string>> searchPaths;
++	std::string MissingPackageMessage(const NameString& name, const NameString& neededBy) const;
+ 	Array<std::string> maps;
+ 
+ 	// So that we don't have to build fs::path()s all over the place
+ 	fs::path gameRootFolderPath;
+ 	fs::path gameSystemFolderPath;
++	fs::path gameWritableSystemFolderPath;
+ 	fs::path gameSaveFolderPath;
+ 	fs::path gameCacheFolderPath;
+ 
+
+diff --git a/SurrealEngine/Packages/Extension/Windows/TabGroup/URootWindow.cpp b/SurrealEngine/Packages/Extension/Windows/TabGroup/URootWindow.cpp
+index 4337e10d..2151e6c3 100644
+--- a/SurrealEngine/Packages/Extension/Windows/TabGroup/URootWindow.cpp
++++ b/SurrealEngine/Packages/Extension/Windows/TabGroup/URootWindow.cpp
+@@ -11,6 +11,7 @@
+ #include "Packages/Core/Properties/UStructProperty.h"
+ #include "Engine.h"
+ #include "VM/ScriptCall.h"
++#include <surrealwidgets/switch_startup_log.h>
+ 
+ void URootWindow::InitWindow()
+ {
+@@ -534,14 +535,49 @@ bool URootWindow::OnWindowKeyDown(EInputKey key)
+ 
+ bool URootWindow::OnWindowKeyUp(EInputKey key)
+ {
++	if (SwitchStartupClickTrace())
++		SwitchStartupLog("OK root key up enter key=%d", (int)key);
++
++	const bool trace = SwitchStartupClickTrace();
++	if (trace)
++		SwitchStartupBegin("root key focus");
+ 	UWindow* focus = FocusWindow();
++	if (trace)
++	{
++		const char* focusClass = focus ? UObject::GetUClassName(focus).ToString().c_str() : "-";
++		SwitchStartupLog("OK root key focus class=%s", focusClass);
++	}
+ 	if (!focus)
+-		return IsModalOpen();
++	{
++		if (trace)
++			SwitchStartupBegin("root key modal");
++		bool modal = IsModalOpen();
++		if (trace)
++			SwitchStartupOk("root key modal");
++		return modal;
++	}
+ 
+ 	for (UWindow* cur = focus; cur; cur = cur->parentOwner())
+ 	{
++		if (trace)
++		{
++			SwitchStartupLog("BEGIN raw key release class=%s",
++				UObject::GetUClassName(cur).ToString().c_str());
++		}
+ 		if (cur->RawKeyPressed(key, EInputType::IST_Release, false))
++		{
++			if (trace)
++			{
++				SwitchStartupLog("OK raw key release class=%s handled=1",
++					UObject::GetUClassName(cur).ToString().c_str());
++			}
+ 			return true;
++		}
++		if (trace)
++		{
++			SwitchStartupLog("OK raw key release class=%s handled=0",
++				UObject::GetUClassName(cur).ToString().c_str());
++		}
+ 	}
+ 
+ 	// To do: fire these for specific window types
+@@ -551,7 +587,12 @@ bool URootWindow::OnWindowKeyUp(EInputKey key)
+ 	// event bool ListRowActivated(window list, int rowId)
+ 	// event bool ListSelectionChanged(window list, int numSelections, int focusRowId)
+ 
+-	return IsModalOpen();
++	if (trace)
++		SwitchStartupBegin("root key modal");
++	bool modal = IsModalOpen();
++	if (trace)
++		SwitchStartupOk("root key modal");
++	return modal;
+ }
+ 
+ bool URootWindow::IsModalOpen()
+
+diff --git a/SurrealEngine/Packages/Extension/Windows/UWindow.cpp b/SurrealEngine/Packages/Extension/Windows/UWindow.cpp
+index e937c6c5..317220ad 100644
+--- a/SurrealEngine/Packages/Extension/Windows/UWindow.cpp
++++ b/SurrealEngine/Packages/Extension/Windows/UWindow.cpp
+@@ -14,6 +14,7 @@
+ #include "Packages/Engine/Subsystems/USurrealAudioDevice.h"
+ #include "Packages/Engine/Resources/UFont.h"
+ #include "Packages/Extension/UPlayerPawnExt.h"
++#include <surrealwidgets/switch_startup_log.h>
+ 
+ void UWindow::UpdateLayout()
+ {
+@@ -1377,11 +1378,24 @@ bool UWindow::RawMouseButtonPressed(float pointX, float pointY, EInputKey button
+ 
+ bool UWindow::RawKeyPressed(EInputKey key, EInputType iState, bool bRepeat)
+ {
+-	return CallEvent(this, "RawKeyPressed", {
++	const bool trace = key == IK_LeftMouse && iState == EInputType::IST_Release &&
++		SwitchStartupClickTrace();
++	if (trace)
++	{
++		SwitchStartupLog("BEGIN raw key event class=%s",
++			UObject::GetUClassName(this).ToString().c_str());
++	}
++	bool handled = CallEvent(this, "RawKeyPressed", {
+ 		ExpressionValue::ByteValue(key),
+ 		ExpressionValue::ByteValue(iState),
+ 		ExpressionValue::BoolValue(bRepeat)
+ 		}).ToBool();
++	if (trace)
++	{
++		SwitchStartupLog("OK raw key event class=%s handled=%d",
++			UObject::GetUClassName(this).ToString().c_str(), handled ? 1 : 0);
++	}
++	return handled;
+ }
+ 
+ bool UWindow::MouseButtonPressed(float pointX, float pointY, EInputKey button, int numClicks)

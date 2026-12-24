@@ -1,0 +1,197 @@
+flipendo: Harry Potter 2: its sound objects' extra fields and XA sounds, no IpDrv package, actors' tick parents
+
+diff --git a/SurrealEngine/Packages/Engine/Resources/Level/ULevel.cpp b/SurrealEngine/Packages/Engine/Resources/Level/ULevel.cpp
+index 5088612a..7011ea88 100644
+--- a/SurrealEngine/Packages/Engine/Resources/Level/ULevel.cpp
++++ b/SurrealEngine/Packages/Engine/Resources/Level/ULevel.cpp
+@@ -7,6 +7,7 @@
+ #include "Packages/Engine/Resources/Level/UModel.h"
+ #include "Engine.h"
+ #include "VM/ScriptCall.h"
++#include "HP2.h"
+ 
+ ULevel::ULevel(NameString name, UClass* base, ObjectFlags flags) : ULevelBase(name, base, flags)
+ {
+@@ -64,8 +65,17 @@ void ULevel::TickActor(float elapsed, UActor* actor)
+ 	if (!actor)
+ 		return;
+ 
++	if (engine->LaunchInfo.IsHarryPotter2())
++	{
++		// Harry Potter 2: its TickParent and TickParent2 tick first, then its owner (src/hp2/HP2Tick.cpp)
++		if (!actor->bDeleteMe())
++		{
++			for (int i = 0; i < 3; i++)
++				TickActor(elapsed, HP2::TickBefore(actor, i));
++		}
++	}
+ 	// If we have an owner, tick it first
+-	if (!actor->bDeleteMe() && actor->Owner())
++	else if (!actor->bDeleteMe() && actor->Owner())
+ 	{
+ 		TickActor(elapsed, actor->Owner());
+ 	}
+@@ -77,6 +87,10 @@ void ULevel::TickActor(float elapsed, UActor* actor)
+ 	// Mark actor as ticked
+ 	actor->bTicked() = ticked;
+ 
++	// Harry Potter 2's special pause stops every actor but the ones that may move in it (src/hp2/HP2Tick.cpp)
++	if (engine->LaunchInfo.IsHarryPotter2() && !HP2::SpecialPauseTick(actor, elapsed))
++		return;
++
+ 	// Tick the actor for this turn
+ 	actor->Tick(elapsed);
+ 
+diff --git a/SurrealEngine/Packages/Engine/Resources/USound.cpp b/SurrealEngine/Packages/Engine/Resources/USound.cpp
+index df526a71..6a58ecb3 100644
+--- a/SurrealEngine/Packages/Engine/Resources/USound.cpp
++++ b/SurrealEngine/Packages/Engine/Resources/USound.cpp
+@@ -2,6 +2,7 @@
+ #include "Precomp.h"
+ #include "USound.h"
+ #include "Engine.h"
++#include "HP2.h"
+ #include "Audio/AudioSource.h"
+ #include "Audio/AudioDevice.h"
+ #include "Packages/Engine/Subsystems/USurrealAudioDevice.h"
+@@ -15,11 +16,33 @@ void USound::Load(ObjectStream* stream)
+ 	UObject::Load(stream);
+ 
+ 	Format = stream->ReadName();
++	bool hp2 = engine->LaunchInfo.IsHarryPotter2();
++	if (hp2)
++	{
++		HP2Flags = stream->ReadUInt32();
++		HP2Values[0] = stream->ReadUInt32();
++		if (stream->GetVersion() > 76)
++			HP2Values[1] = stream->ReadUInt32();
++		if (stream->GetVersion() > 77)
++		{
++			HP2Values[2] = stream->ReadUInt32();
++			HP2Values[3] = stream->ReadUInt32();
++		}
++		if (stream->GetVersion() > 78)
++			HP2Values[4] = stream->ReadUInt32();
++	}
+ 	if (stream->GetVersion() >= 63)
+ 		stream->ReadUInt32(); // lazy array skip offset
+ 	uint32_t size = stream->ReadIndex();
+ 	Data.resize(size);
+ 	stream->ReadBytes(Data.data(), size);
++	if (hp2 && (HP2Flags & 0x80))
++	{
++		stream->ReadUInt32(); // lazy array skip offset
++		size = stream->ReadIndex();
++		HP2ExtraData.resize(size);
++		stream->ReadBytes(HP2ExtraData.data(), size);
++	}
+ }
+ 
+ void USound::Save(PackageStreamWriter* stream)
+@@ -27,12 +50,34 @@ void USound::Save(PackageStreamWriter* stream)
+ 	UObject::Save(stream);
+ 
+ 	stream->WriteName(Format);
++	bool hp2 = engine->LaunchInfo.IsHarryPotter2();
++	if (hp2)
++	{
++		stream->WriteUInt32(HP2Flags);
++		stream->WriteUInt32(HP2Values[0]);
++		if (stream->GetVersion() > 76)
++			stream->WriteUInt32(HP2Values[1]);
++		if (stream->GetVersion() > 77)
++		{
++			stream->WriteUInt32(HP2Values[2]);
++			stream->WriteUInt32(HP2Values[3]);
++		}
++		if (stream->GetVersion() > 78)
++			stream->WriteUInt32(HP2Values[4]);
++	}
+ 	if (stream->GetVersion() >= 63)
+ 		stream->BeginSkipOffset();
+ 	stream->WriteIndex((int)Data.size());
+ 	stream->WriteBytes(Data.data(), (uint32_t)Data.size());
+ 	if (stream->GetVersion() >= 63)
+ 		stream->EndSkipOffset();
++	if (hp2 && (HP2Flags & 0x80))
++	{
++		stream->BeginSkipOffset();
++		stream->WriteIndex((int)HP2ExtraData.size());
++		stream->WriteBytes(HP2ExtraData.data(), (uint32_t)HP2ExtraData.size());
++		stream->EndSkipOffset();
++	}
+ }
+ 
+ // Loads sound samples if they are not already loaded
+@@ -51,6 +96,11 @@ void USound::CheckSoundSamples()
+ 	{
+ 		source = AudioSource::CreateMp3(Data);
+ 	}
++	else if (Format == "XA" && engine->LaunchInfo.IsHarryPotter2())
++	{
++		// HP2's EA-XA ADPCM; HP2Values hold the sample count, bits, channels and rate
++		source = AudioSource::CreateWav(HP2::DecodeXA(Data, HP2Values[1], HP2Values[3], HP2Values[4]));
++	}
+ 	else
+ 	{
+ 		Exception::Throw("Unsupported sound format: " + Format.ToString());
+@@ -58,7 +108,8 @@ void USound::CheckSoundSamples()
+ 
+ 	#define ALIGN(x, a) ((x & ~(a-1)) + a)
+ 	samples.resize(ALIGN(source->GetSamples(), 4));
+-	samples.resize(ALIGN(source->ReadSamples(samples.data(), samples.size()), 4));
++	// Keep exactly the samples read: ALIGN always adds 1-4 zeros, which a looping sound played as a gap at every wrap
++	samples.resize(source->ReadSamples(samples.data(), samples.size()));
+ 
+ 	frequency = source->GetFrequency();
+ 	duration = samples.size() / (float)frequency;
+@@ -68,7 +119,12 @@ void USound::CheckSoundSamples()
+ 	loopInfo.LoopStart = source->loopStart;
+ 	loopInfo.LoopEnd = source->loopEnd;
+ 
+-	engine->audiodev->GetDevice()->AddSound(this);
++	// Diagnostic InitDevice skips AudioDevice::Create, so GetDevice() is null.
++	if (engine->audiodev)
++	{
++		if (AudioDevice* device = engine->audiodev->GetDevice())
++			device->AddSound(this);
++	}
+ }
+ 
+ float USound::GetDuration()
+diff --git a/SurrealEngine/Packages/Engine/Resources/USound.h b/SurrealEngine/Packages/Engine/Resources/USound.h
+index c937674f..4db521f2 100644
+--- a/SurrealEngine/Packages/Engine/Resources/USound.h
++++ b/SurrealEngine/Packages/Engine/Resources/USound.h
+@@ -32,6 +32,11 @@ public:
+ 	NameString Format;
+ 	Array<uint8_t> Data;
+ 
++	// Harry Potter 2: flags, five more ints (some only in later package versions) and, with flag 0x80, a second data block
++	uint32_t HP2Flags = 0;
++	uint32_t HP2Values[5] = {};
++	Array<uint8_t> HP2ExtraData;
++
+ 	Array<float> samples;
+ 	float duration = 0.0f;
+ 	int frequency = 0;
+diff --git a/SurrealEngine/PropertyOffsets.cpp b/SurrealEngine/PropertyOffsets.cpp
+index 5308fe1c..4414bc97 100644
+--- a/SurrealEngine/PropertyOffsets.cpp
++++ b/SurrealEngine/PropertyOffsets.cpp
+@@ -5603,9 +5603,12 @@ void InitPropertyOffsets(PackageManager* packages)
+ 	InitPropertyOffsets_WarpZoneMarker(packages);
+ 	InitPropertyOffsets_LiftCenter(packages);
+ 	InitPropertyOffsets_RenderIterator(packages);
+-	InitPropertyOffsets_InternetLink(packages);
+-	InitPropertyOffsets_UdpLink(packages);
+-	InitPropertyOffsets_TcpLink(packages);
++	if (!packages->IsHarryPotter2()) // HP2 ships without IpDrv
++	{
++		InitPropertyOffsets_InternetLink(packages);
++		InitPropertyOffsets_UdpLink(packages);
++		InitPropertyOffsets_TcpLink(packages);
++	}
+ 	InitPropertyOffsets_RMusic_Player(packages);
+ 	if (packages->IsUnreal1())
+ 	{

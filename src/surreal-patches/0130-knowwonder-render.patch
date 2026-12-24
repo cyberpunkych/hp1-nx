@@ -1,0 +1,2325 @@
+flipendo: KnowWonder rendering (FOV, skeletal meshes, particles, translucency, vertex alpha, actor shadows, textures; loading screen; menu canvas, coronas); BSP surfaces take the zone on the camera's side and sprites are drawn right side up (any game)
+
+diff --git a/SurrealEngine/Light/LightSystem.cpp b/SurrealEngine/Light/LightSystem.cpp
+index 7bc99bcb..10c4ad8b 100644
+--- a/SurrealEngine/Light/LightSystem.cpp
++++ b/SurrealEngine/Light/LightSystem.cpp
+@@ -57,6 +57,12 @@ void LightSystem::BeginFrame()
+ 		uint8_t lightType = actor->LightType();
+ 		if (lightType == LT_None || actor->LightBrightness() == 0)
+ 			continue;
++#if defined(FLIPENDO_SWITCH2)
++		// Spawned spell projectiles are Transient LT_Steady lights. Leaving them out of the
++		// light tree keeps later collectors from seeing a light that moves every cast frame.
++		if (AllFlags(actor->Flags, ObjectFlags::Transient))
++			continue;
++#endif
+ 
+ 		bool needsUpdate = false;
+ 
+@@ -141,6 +147,12 @@ void LightSystem::UpdateLightList(UActor* actor)
+ 	{
+ 		if (!light->bCorona() && light->bSpecialLit() == actor->bSpecialLit())
+ 		{
++#if defined(FLIPENDO_SWITCH2)
++			// A spawned spell light is Transient and moves every frame. Tracing it onto nearby
++			// meshes is part of the per-cast stall, and the BSP lightmaps already skip it.
++			if (AllFlags(light->Flags, ObjectFlags::Transient))
++				continue;
++#endif
+ 			float radius = light->WorldLightRadius();
+ 			vec3 L = light->Location() - location;
+ 			if (dot(L, L) < radius * radius && !engine->Level->Collision.TraceAnyHit(light->Location(), location, actor, false, true, true))
+
+diff --git a/SurrealEngine/Light/LightSystem.h b/SurrealEngine/Light/LightSystem.h
+index 1131d88f..55a8c9bd 100644
+--- a/SurrealEngine/Light/LightSystem.h
++++ b/SurrealEngine/Light/LightSystem.h
+@@ -200,7 +200,7 @@ public:
+ 	void InitVertexLight(VertexLight& vertexlight, UActor* actor, UZoneInfo* zoneActor, const vec4& boundingSphere);
+ 
+ private:
+-	TextureInfo GetLightmap(UModel* model, int lightmapIndex, const Coords& coords, UZoneInfo* zoneActor, const vec3& worldLocation, float radius, UMover* mover, bool specialLit);
++	TextureInfo GetLightmap(UModel* model, int lightmapIndex, const Coords& coords, UZoneInfo* zoneActor, const vec3& worldLocation, float radius, UMover* mover, bool specialLit, const std::vector<UActor*>* moverLights = nullptr); // moverLights (KnowWonder)
+ 	TextureInfo GetFogmap(UModel* model, int lightmapIndex, const Coords& coords, UZoneInfo* zoneActor);
+ 	void CheckLight(UActor* light);
+ 	void UpdateFogmapTexture(uint32_t* texels, UModel* model, const Coords& mapCoords, int lightMap, UZoneInfo* zoneActor);
+
+diff --git a/SurrealEngine/Light/LightSystem_Light.cpp b/SurrealEngine/Light/LightSystem_Light.cpp
+index ea72ae84..f2e11d42 100644
+--- a/SurrealEngine/Light/LightSystem_Light.cpp
++++ b/SurrealEngine/Light/LightSystem_Light.cpp
+@@ -9,6 +9,7 @@
+ #include "Packages/Engine/Actors/Info/UZoneInfo.h"
+ #include "Packages/Engine/Resources/Level/UPolys.h"
+ #include "Packages/Engine/Resources/Level/UModel.h"
++#include "KW.h"
+ 
+ TextureInfo LightSystem::GetMoverLightmap(UMover* mover, const Poly& poly, UZoneInfo* zoneActor, UModel* model)
+ {
+@@ -62,6 +63,19 @@ TextureInfo LightSystem::GetMoverLightmap(UMover* mover, const Poly& poly, UZone
+ 		mover->Light.Radius = radius;
+ 	}
+ 
++	// KnowWonder lights a bDynamicLightMover's surface by the lights permeating the mover's leaf in front of
++	// the surface (src/knowwonder/KWLightmap.cpp), not by the lights that see the mover's pivot
++	static std::vector<UActor*> kwMoverLights;
++	bool kwDynamic = mover->bDynamicLightMover() && engine->LaunchInfo.IsKnowWonder();
++	if (kwDynamic)
++	{
++		mat4 brushToWorld = mat4::translate(mover->Location()) * Coords::Rotation(mover->Rotation()).ToMatrix() * mat4::scale(scale) * mat4::translate(-mover->PrePivot());
++		vec3 point = (brushToWorld * vec4(poly.Base, 1.0f)).xyz();
++		vec3 normal = normalize((brushToWorld * vec4(poly.Normal, 0.0f)).xyz());
++		kwMoverLights.clear();
++		KW::DynamicMoverLights(mover, point, normal, kwMoverLights);
++	}
++
+ 	// There is probably a better way to calculate this
+ 	vec3 worldLocation = (objectToWorld * vec4(mover->Light.Center, 1.0f)).xyz();
+ 	vec3 v = (objectToWorld * vec4(mover->Light.Center + vec3(mover->Light.Radius), 1.0f)).xyz() - worldLocation;
+@@ -71,7 +85,7 @@ TextureInfo LightSystem::GetMoverLightmap(UMover* mover, const Poly& poly, UZone
+ 		model, poly.BrushPolyIndex, worldCoords, zoneActor,
+ 		worldLocation,
+ 		worldRadius,
+-		mover->bDynamicLightMover() ? mover : nullptr, mover->bSpecialLit());
++		mover->bDynamicLightMover() ? mover : nullptr, mover->bSpecialLit(), kwDynamic ? &kwMoverLights : nullptr);
+ }
+ 
+ TextureInfo LightSystem::GetLevelLightmap(BspSurface& surface, UZoneInfo* zoneActor, UModel* model)
+@@ -84,7 +98,7 @@ TextureInfo LightSystem::GetLevelLightmap(BspSurface& surface, UZoneInfo* zoneAc
+ 	return GetLightmap(model, surface.LightMap, mapCoords, zoneActor, surface.Center, surface.Radius, nullptr, surface.PolyFlags & PF_SpecialLit);
+ }
+ 
+-TextureInfo LightSystem::GetLightmap(UModel* model, int lightmapIndex, const Coords& coords, UZoneInfo* zoneActor, const vec3& worldLocation, float radius, UMover* dynamicMover, bool specialLit)
++TextureInfo LightSystem::GetLightmap(UModel* model, int lightmapIndex, const Coords& coords, UZoneInfo* zoneActor, const vec3& worldLocation, float radius, UMover* dynamicMover, bool specialLit, const std::vector<UActor*>* moverLights)
+ {
+ 	if (lightmapIndex < 0)
+ 		return {};
+@@ -138,6 +152,12 @@ TextureInfo LightSystem::GetLightmap(UModel* model, int lightmapIndex, const Coo
+ 				light->Light.LightmapCheckCounter = checkCounter;
+ 				if (!light->bStatic() && !light->bNoDelete() && light->bSpecialLit() == specialLit)
+ 				{
++#if defined(FLIPENDO_SWITCH2)
++					// Spawned spell projectiles are Transient and carry a moving LT_Steady light.
++					// Rebuilding every nearby BSP lightmap for that light is the per-cast hitch.
++					if (AllFlags(light->Flags, ObjectFlags::Transient))
++						continue;
++#endif
+ 					CheckLight(light);
+ 					lastDynamicUpdate = std::max(lastDynamicUpdate, light->Light.LastUpdate);
+ 					TempDynLightList.push_back(light);
+@@ -150,6 +170,29 @@ TextureInfo LightSystem::GetLightmap(UModel* model, int lightmapIndex, const Coo
+ 		// To do: ideally we only want to do this if the mover moved
+ 		lastDynamicUpdate = FrameCounter;
+ 
++		if (moverLights) // KnowWonder's lights, plus the dynamic lights near the surface
++		{
++			for (UActor* light : *moverLights)
++			{
++				CheckLight(light);
++				TempDynLightList.push_back(light);
++			}
++			LightTree.CollectLights(worldLocation, radius);
++			for (UActor* light : LightTree.CollectedLights)
++			{
++				if (!light->bStatic() && !light->bNoDelete() && light->bSpecialLit() == specialLit &&
++					std::find(moverLights->begin(), moverLights->end(), light) == moverLights->end())
++				{
++#if defined(FLIPENDO_SWITCH2)
++					if (AllFlags(light->Flags, ObjectFlags::Transient))
++						continue;
++#endif
++					CheckLight(light);
++					TempDynLightList.push_back(light);
++				}
++			}
++		}
++		else
+ 		for (UActor* light : dynamicMover->TouchingLights.List)
+ 		{
+ 			CheckLight(light);
+
+diff --git a/SurrealEngine/Light/LightmapBuilder.cpp b/SurrealEngine/Light/LightmapBuilder.cpp
+index b5afb5c2..4de9f313 100644
+--- a/SurrealEngine/Light/LightmapBuilder.cpp
++++ b/SurrealEngine/Light/LightmapBuilder.cpp
+@@ -8,6 +8,8 @@
+ #include "Packages/Core/UClass.h"
+ #include "RenderDevice/RenderDevice.h"
+ #include "Math/hsb.h"
++#include "Engine.h"
++#include "KW.h"
+ #include <cstring>
+ 
+ #ifdef USE_SSE2
+@@ -41,6 +43,8 @@ void LightmapBuilder::SetAmbientLight(UZoneInfo* zoneActor)
+ 	// Initialize lightmap with the ambient color
+ 
+ 	vec3 ambientColor = hsbtorgb(zoneActor->AmbientHue(), zoneActor->AmbientSaturation(), zoneActor->AmbientBrightness()); // To do: is this the correct scale?
++	if (engine->LaunchInfo.IsKnowWonder()) // HP1's ambient fill (src/knowwonder/KWLightmap.cpp)
++		ambientColor = KW::LightmapAmbient(zoneActor);
+ 	// To do: is there more ambient light than just from the zone?
+ 
+ 	for (vec3& c : lightcolors)
+@@ -79,7 +83,9 @@ void LightmapBuilder::AddStaticLights(UModel* model, int lightMap)
+ 			if (light->LightType() != LT_None && light->LightBrightness() > 0)
+ 			{
+ 				Shadow.Load(model, lightMap, lightindex);
+-				Effect.Run(light, width, height, WorldLocations(), base, WorldNormal(), Shadow.Pixels(), illuminationmap.data());
++				// HP1's falloff, LightSource and LightRadiusInner (src/knowwonder/KWLightmap.cpp)
++				if (!engine->LaunchInfo.IsKnowWonder() || !KW::LightmapIllumination(light, width * height, WorldLocations(), base, WorldNormal(), Shadow.Pixels(), illuminationmap.data()))
++					Effect.Run(light, width, height, WorldLocations(), base, WorldNormal(), Shadow.Pixels(), illuminationmap.data());
+ 				AddLightContribution(light);
+ 			}
+ 		}
+@@ -94,7 +100,9 @@ void LightmapBuilder::AddDynamicLights(UModel* model, int lightMap, const Array<
+ 	{
+ 		if (light->LightType() != LT_None && light->LightBrightness() > 0)
+ 		{
+-			Effect.Run(light, width, height, WorldLocations(), base, WorldNormal(), Shadow.Pixels(), illuminationmap.data());
++			// HP1's falloff, LightSource and LightRadiusInner (src/knowwonder/KWLightmap.cpp)
++			if (!engine->LaunchInfo.IsKnowWonder() || !KW::LightmapIllumination(light, width * height, WorldLocations(), base, WorldNormal(), Shadow.Pixels(), illuminationmap.data()))
++				Effect.Run(light, width, height, WorldLocations(), base, WorldNormal(), Shadow.Pixels(), illuminationmap.data());
+ 			AddLightContribution(light);
+ 		}
+ 	}
+@@ -102,6 +110,12 @@ void LightmapBuilder::AddDynamicLights(UModel* model, int lightMap, const Array<
+ 
+ void LightmapBuilder::AddLightContribution(UActor* light)
+ {
++	if (engine->LaunchInfo.IsKnowWonder()) // HP1's light colour and 7-bit clamps (src/knowwonder/KWLightmap.cpp)
++	{
++		KW::AddLightmapLight(light, illuminationmap.data(), lightcolors.data(), width * height);
++		return;
++	}
++
+ #if 1
+ 	vec3 lightcolor = GetLightColor(light);
+ 	float lightcolorR = lightcolor.r;
+
+diff --git a/SurrealEngine/Packages/Engine/Actors/UActor_Render.cpp b/SurrealEngine/Packages/Engine/Actors/UActor_Render.cpp
+index a457b9a0..254714c9 100644
+--- a/SurrealEngine/Packages/Engine/Actors/UActor_Render.cpp
++++ b/SurrealEngine/Packages/Engine/Actors/UActor_Render.cpp
+@@ -6,6 +6,8 @@
+ #include "Packages/Engine/Resources/Level/UModel.h"
+ #include "Packages/Engine/Resources/Mesh/USkeletalMesh.h"
+ #include "Packages/Engine/Resources/Textures/UTexture.h"
++#include "Engine.h"
++#include "KW.h"
+ 
+ void UActor::UpdateBspInfo()
+ {
+@@ -19,6 +21,9 @@ void UActor::UpdateBspInfo()
+ 		mat4 objectToWorld = mat4::translate(Location() + PrePivot()) * Coords::Rotation(Rotation()).ToMatrix() * mat4::scale(DrawScale());
+ 		mat4 meshToWorld = objectToWorld * mesh->meshToObject;
+ 		bbox = mesh->BoundingBox.transform(meshToWorld);
++		if (engine->LaunchInfo.IsKnowWonder()) // HP1 skeletal render box (src/knowwonder/Anim)
++			if (auto skel = UObject::TryCast<USkeletalMesh>(mesh))
++				bbox = KW::GetRenderBoundingBox(this, skel);
+ 	}
+ 	else if ((dt == DT_Sprite || dt == DT_SpriteAnimOnce) && (Texture()))
+ 	{
+@@ -30,6 +35,10 @@ void UActor::UpdateBspInfo()
+ 		bbox.min = location - extents;
+ 		bbox.max = location + extents;
+ 	}
++	else if (dt == 8 && engine->LaunchInfo.IsKnowWonder()) // DT_Particles (ParticleFX)
++	{
++		bbox = KW::GetParticleBoundingBox(this);
++	}
+ 	else if (dt == DT_Brush && Brush())
+ 	{
+ 		UModel* brush = Brush();
+
+diff --git a/SurrealEngine/Packages/Engine/Resources/Textures/UIceTexture.cpp b/SurrealEngine/Packages/Engine/Resources/Textures/UIceTexture.cpp
+index 07a06c4e..23cfa38c 100644
+--- a/SurrealEngine/Packages/Engine/Resources/Textures/UIceTexture.cpp
++++ b/SurrealEngine/Packages/Engine/Resources/Textures/UIceTexture.cpp
+@@ -1,9 +1,16 @@
+ 
+ #include "Precomp.h"
+ #include "UIceTexture.h"
++#include "Engine.h"
++#include "KW.h"
+ 
+ void UIceTexture::UpdateFrame()
+ {
++	if (engine->LaunchInfo.IsKnowWonder()) // Fire.dll's refraction and panning (src/knowwonder/KWIceTexture.cpp)
++	{
++		KW::UpdateIceTexture(this, 1.0f / (MaxFrameRate() > 0.0f ? MaxFrameRate() : 25.0f));
++		return;
++	}
+ 	if (!TextureModified)
+ 	{
+ 		UnrealMipmap& mipmap = UsedMipmaps.front();
+
+diff --git a/SurrealEngine/Packages/Engine/Resources/Textures/UScriptedTexture.cpp b/SurrealEngine/Packages/Engine/Resources/Textures/UScriptedTexture.cpp
+index 3b522523..80f6309e 100644
+--- a/SurrealEngine/Packages/Engine/Resources/Textures/UScriptedTexture.cpp
++++ b/SurrealEngine/Packages/Engine/Resources/Textures/UScriptedTexture.cpp
+@@ -63,7 +63,7 @@ void UScriptedTexture::DrawColoredText(float X, float Y, const std::string& Text
+ 
+ 	uint8_t color = Palette()->FindBestColor(FontColor);
+ 
+-	for (char c : Text)
++	for (char32_t c : UFont::Codepoints(Text))
+ 	{
+ 		FontGlyph glyph = Font->GetGlyph(c);
+ 		if (!glyph.Texture)
+@@ -83,7 +83,7 @@ void UScriptedTexture::DrawText(float X, float Y, const std::string& Text, UFont
+ 	if (!Font)
+ 		return;
+ 
+-	for (char c : Text)
++	for (char32_t c : UFont::Codepoints(Text))
+ 	{
+ 		FontGlyph glyph = Font->GetGlyph(c);
+ 		if (!glyph.Texture)
+@@ -118,7 +118,7 @@ void UScriptedTexture::TextSize(const std::string& Text, float& XL, float& YL, U
+ 
+ 	int x = 0;
+ 	int y = 0;
+-	for (char c : Text)
++	for (char32_t c : UFont::Codepoints(Text))
+ 	{
+ 		FontGlyph glyph = Font->GetGlyph(c);
+ 		x += glyph.USize;
+
+diff --git a/SurrealEngine/Render/RenderCanvas.cpp b/SurrealEngine/Render/RenderCanvas.cpp
+index 56d705f2..03ccb0dc 100644
+--- a/SurrealEngine/Render/RenderCanvas.cpp
++++ b/SurrealEngine/Render/RenderCanvas.cpp
+@@ -8,6 +8,7 @@
+ #include "Packages/Engine/UViewport.h"
+ #include "Packages/Engine/UCanvas.h"
+ #include "Packages/Engine/UConsole.h"
++#include "Packages/Engine/USurrealClient.h"
+ #include "Packages/Engine/Resources/UFont.h"
+ #include "Packages/Engine/Resources/UPalette.h"
+ #include "Packages/Engine/Resources/Level/UModel.h"
+@@ -25,6 +26,10 @@
+ #include "GameWindow.h"
+ #include "VM/ScriptCall.h"
+ #include "Engine.h"
++#include "KW.h"
++#include "HP1.h"
++#include <chrono>
++#include <cstdio>
+ 
+ void RenderSubsystem::ResetCanvas()
+ {
+@@ -32,6 +37,8 @@ void RenderSubsystem::ResetCanvas()
+ 	// Assume 1280x960 for UT and newer.
+ 	int vertResolution = engine->LaunchInfo.ue1Version < 400 ? 768 : 960;
+ 	Canvas.uiscale = std::max((engine->viewport->ViewportHeight() + vertResolution / 2) / vertResolution, 1);
++	if (engine->LaunchInfo.IsKnowWonder()) // fractional UI scale (src/knowwonder/KWCanvas.cpp)
++		Canvas.uiscale = KW::CanvasUIScale(engine->viewport->ViewportHeight());
+ 
+ 	SceneNode frame;
+ 	Canvas.Frame.XB = 0;
+@@ -65,11 +72,8 @@ void RenderSubsystem::ResetCanvas()
+ 	engine->canvas->SizeX() = sizeX;
+ 	engine->canvas->SizeY() = sizeY;
+ 
+-	if (engine->LaunchInfo.IsHarryPotter1())
+-	{
+-		engine->canvas->ClipX() = (float)sizeY * (4.0f / 3.0f);
+-		engine->canvas->SizeX() = (int)std::round(sizeY * (4.0f / 3.0f));
+-	}
++	if (engine->LaunchInfo.IsKnowWonder()) // full-width HUD canvas; menus get a 4:3 area in PostRender (src/knowwonder/KWCanvas.cpp)
++		KW::SetCanvasArea(Canvas.Frame, Canvas.uiscale, false);
+ 
+ 	//engine->viewport->bShowWindowsMouse() = true; // bShowWindowsMouse is set to true by WindowConsole if mouse cursor should be visible
+ 	//engine->viewport->bWindowsMouseAvailable() = true; // if true then RenderUWindow updates mouse pos from (WindowsMouseX,WindowsMouseY), otherwise it uses KeyEvent(IK_MouseX, delta) + KeyEvent(IK_MouseY, delta). Maybe used for windowed mode?
+@@ -91,7 +95,16 @@ void RenderSubsystem::RenderOverlays()
+ 	Device->SetSceneNode(&Canvas.Frame);
+ 	if (engine->viewport->Actor())
+ 	{
+-		if (engine->LaunchInfo.ue1Version > 219)
++		if (engine->LaunchInfo.IsKnowWonder())
++		{
++			// URender::DrawWorld (HP1 and HP2) only raises RenderOverlays without bBehindView, on the ViewTarget if any.
++			// (Weapon.RenderOverlays draws the first person weapon with Canvas.DrawActor, which leaves it bHidden:
++			// in third person that hid Harry's wand for good.)
++			UPlayerPawn* player = engine->viewport->Actor();
++			if (!player->bBehindView())
++				CallEvent(player->ViewTarget() ? player->ViewTarget() : player, EventName::RenderOverlays, { ExpressionValue::ObjectValue(engine->canvas) });
++		}
++		else if (engine->LaunchInfo.ue1Version > 219)
+ 		{
+ 			CallEvent(engine->viewport->Actor(), EventName::RenderOverlays, { ExpressionValue::ObjectValue(engine->canvas) });
+ 		}
+@@ -112,13 +125,41 @@ void RenderSubsystem::PostRender()
+ 	Device->SetSceneNode(&Canvas.Frame);
+ 	if (engine->viewport->Actor())
+ 		CallEvent(engine->viewport->Actor(), EventName::PostRender, { ExpressionValue::ObjectValue(engine->canvas) });
++	if (engine->LaunchInfo.IsKnowWonder()) // console/menus in a centred 4:3 area (src/knowwonder/KWCanvas.cpp)
++	{
++		KW::SetCanvasArea(Canvas.Frame, Canvas.uiscale, true);
++		Device->SetSceneNode(&Canvas.Frame);
++	}
+ 	CallEvent(engine->console, EventName::PostRender, { ExpressionValue::ObjectValue(engine->canvas) });
++	if (engine->LaunchInfo.IsKnowWonder())
++	{
++		KW::SetCanvasArea(Canvas.Frame, Canvas.uiscale, false);
++		Device->SetSceneNode(&Canvas.Frame);
++	}
++	if (engine->LaunchInfo.IsHarryPotter1())
++		HP1::PostRenderMods(engine->canvas); // src/hp1/mods overlays (skip prompts), on top of HUD and menus
+ 	DrawTimedemoStats();
++	DrawSwitchFpsOverlay();
+ 	
+ 	if (ShowCollisionDebug)
+ 		DrawCollisionDebug();
+ }
+ 
++// A frame with only the console's DrawLevelInfo on a black screen (the loading screen UGameEngine::LoadMap shows)
++void RenderSubsystem::DrawLevelInfo(const std::string& levelEnterText)
++{
++	Device->Brightness = engine->client->Brightness;
++	Device->Lock(vec4(0.5f, 0.5f, 0.5f, 1.0f), vec4(0.0f, 0.0f, 0.0f, 1.0f), vec4(0.0f), nullptr, nullptr);
++	ResetCanvas();
++	if (engine->LaunchInfo.IsKnowWonder()) // console/menus in a centred 4:3 area (src/knowwonder/KWCanvas.cpp)
++		KW::SetCanvasArea(Canvas.Frame, Canvas.uiscale, true);
++	Device->SetSceneNode(&Canvas.Frame);
++	CallEvent(engine->console, "DrawLevelInfo", { ExpressionValue::ObjectValue(engine->canvas), ExpressionValue::StringValue(levelEnterText) });
++	if (engine->LaunchInfo.IsKnowWonder())
++		KW::SetCanvasArea(Canvas.Frame, Canvas.uiscale, false);
++	Device->Unlock(true);
++}
++
+ void RenderSubsystem::PostRenderFlash()
+ {
+ 	Device->SetSceneNode(&Canvas.Frame);
+@@ -144,10 +185,10 @@ void RenderSubsystem::DrawActor(UActor* actor, bool WireFrame, bool ClearZ)
+ void RenderSubsystem::DrawClippedActor(UActor* actor, bool WireFrame, int X, int Y, int XB, int YB, bool ClearZ)
+ {
+ 	SceneNode frame;
+-	frame.XB = XB * Canvas.uiscale;
+-	frame.YB = YB * Canvas.uiscale;
+-	frame.X = X * Canvas.uiscale;
+-	frame.Y = Y * Canvas.uiscale;
++	frame.XB = Canvas.Frame.XB + (int)(XB * Canvas.uiscale); // relative to the canvas area, float uiscale
++	frame.YB = (int)(YB * Canvas.uiscale);
++	frame.X = (int)(X * Canvas.uiscale);
++	frame.Y = (int)(Y * Canvas.uiscale);
+ 	frame.FX = (float)X * Canvas.uiscale;
+ 	frame.FY = (float)Y * Canvas.uiscale;
+ 	frame.FX2 = frame.FX * 0.5f;
+@@ -265,7 +306,7 @@ void RenderSubsystem::DrawTextBlockRange(float x, float y, const Array<std::stri
+ {
+ 	for (size_t i = start; i < end; i++)
+ 	{
+-		for (char c : textBlocks[i])
++		for (char32_t c : UFont::Codepoints(textBlocks[i]))
+ 		{
+ 			FontGlyph glyph = font->GetGlyph(c);
+ 
+@@ -299,6 +340,23 @@ void RenderSubsystem::DrawTextBlockRange(float x, float y, const Array<std::stri
+ 
+ void RenderSubsystem::DrawText(UFont* font, vec4 color, float orgX, float orgY, float& curX, float& curY, float& curXL, float& curYL, bool newlineAtEnd, const std::string& text, uint32_t polyflags, bool center, float spaceX, float spaceY, float clipX, float clipY, bool noDraw)
+ {
++	if (font->IsNative()) // anti-aliased coverage in the draw color, like the GDI text of HP1's Windows viewport
++	{
++		polyflags = PF_Highlighted;
++		color.a = 1.0f; // GDI ignores DrawColor's alpha; HP2's cutscene text color has A=0, which would make it additive
++	}
++
++	// KnowWonder centres each line on CurX and puts CurX back after it (src/knowwonder/KWCanvas.cpp)
++	const bool centerOnCurX = center && engine->LaunchInfo.IsKnowWonder();
++	const float lineCenter = curX;
++	auto lineStartX = [&](float lineWidth)
++	{
++		if (centerOnCurX)
++			return KW::CenteredTextLineX(lineCenter, lineWidth);
++		return center ? curX + std::round((clipX - lineWidth) * 0.5f) : curX;
++	};
++	const float nextLineX = centerOnCurX ? lineCenter : 0.0f;
++
+ 	float totalWidth = 0.0f;
+ 	float totalHeight = 0.0f;
+ 
+@@ -312,17 +370,14 @@ void RenderSubsystem::DrawText(UFont* font, vec4 color, float orgX, float orgY,
+ 		{
+ 			if (pos != lineBegin)
+ 			{
+-				float centerX = 0;
+-				if (center)
+-					centerX = std::round((clipX - lineWidth) * 0.5f);
+ 				if (!noDraw)
+-					DrawTextBlockRange(orgX + curX + centerX, orgY + curY, textBlocks, lineBegin, pos, font, color, polyflags, spaceX);
++					DrawTextBlockRange(orgX + lineStartX(lineWidth), orgY + curY, textBlocks, lineBegin, pos, font, color, polyflags, spaceX);
+ 				curY += lineHeight;
+ 				totalHeight += lineHeight;
+ 				totalWidth = std::max(totalWidth, lineWidth);
+ 			}
+ 
+-			curX = 0;
++			curX = nextLineX;
+ 			lineBegin = pos + 1;
+ 			lineWidth = 0.0f;
+ 			lineHeight = 0.0f;
+@@ -332,13 +387,10 @@ void RenderSubsystem::DrawText(UFont* font, vec4 color, float orgX, float orgY,
+ 			vec2 blockSize = GetTextSize(font, textBlocks[pos], spaceX, spaceY);
+ 			if (lineWidth + blockSize.x > clipX)
+ 			{
+-				float centerX = 0;
+-				if (center)
+-					centerX = std::round((clipX - lineWidth) * 0.5f);
+ 				if (!noDraw)
+-					DrawTextBlockRange(orgX + curX + centerX, orgY + curY, textBlocks, lineBegin, pos, font, color, polyflags, spaceX);
++					DrawTextBlockRange(orgX + lineStartX(lineWidth), orgY + curY, textBlocks, lineBegin, pos, font, color, polyflags, spaceX);
+ 
+-				curX = 0;
++				curX = nextLineX;
+ 				curY += lineHeight;
+ 				totalHeight += lineHeight;
+ 				totalWidth = std::max(totalWidth, lineWidth);
+@@ -367,16 +419,16 @@ void RenderSubsystem::DrawText(UFont* font, vec4 color, float orgX, float orgY,
+ 
+ 	if (lineBegin < textBlocks.size())
+ 	{
+-		float centerX = 0;
+-		if (center)
+-			centerX = std::round((clipX - lineWidth) * 0.5f);
++		float lineX = lineStartX(lineWidth);
+ 		if (!noDraw)
+-			DrawTextBlockRange(orgX + curX + centerX, orgY + curY, textBlocks, lineBegin, textBlocks.size(), font, color, polyflags, spaceX);
+-		curX += centerX + lineWidth;
++			DrawTextBlockRange(orgX + lineX, orgY + curY, textBlocks, lineBegin, textBlocks.size(), font, color, polyflags, spaceX);
++		curX = lineX + lineWidth;
+ 		curY += lineHeight;
+ 		totalHeight += lineHeight;
+ 		totalWidth = std::max(totalWidth, lineWidth);
+ 	}
++	if (centerOnCurX) // and UCanvas::execDrawText moves it on by the widest line
++		curX = lineCenter + totalWidth;
+ 
+ 	curXL = std::max(curXL, totalWidth);
+ 	curYL = std::max(curYL, totalHeight);
+@@ -392,6 +444,12 @@ void RenderSubsystem::DrawText(UFont* font, vec4 color, float orgX, float orgY,
+ 
+ void RenderSubsystem::DrawTextClipped(UFont* font, vec4 color, float orgX, float orgY, float curX, float curY, const std::string& text, uint32_t polyflags, bool checkHotKey, float clipX, float clipY, bool center)
+ {
++	if (font->IsNative()) // anti-aliased coverage in the draw color, like the GDI text of HP1's Windows viewport
++	{
++		polyflags = PF_Highlighted;
++		color.a = 1.0f; // GDI ignores DrawColor's alpha; HP2's cutscene text color has A=0, which would make it additive
++	}
++
+ 	FontGlyph uglyph = font->GetGlyph('_');
+ 	int uwidth = uglyph.USize;
+ 	int uheight = uglyph.VSize;
+@@ -408,7 +466,7 @@ void RenderSubsystem::DrawTextClipped(UFont* font, vec4 color, float orgX, float
+ 
+ 	bool foundAmpersand = false;
+ 	int maxY = 0;
+-	for (char c : text)
++	for (char32_t c : UFont::Codepoints(text))
+ 	{
+ 		if (checkHotKey && c == '&' && !foundAmpersand)
+ 		{
+@@ -468,7 +526,7 @@ void RenderSubsystem::DrawTextClipped(UFont* font, vec4 color, float orgX, float
+ 
+ 			Rectf dest = Rectf::xywh(orgX + curX + centerX, orgY + curY, (float)glyph.USize, (float)glyph.VSize);
+ 			Rectf src = Rectf::xywh((float)glyph.StartU, (float)glyph.StartV, (float)glyph.USize, (float)glyph.VSize);
+-			DrawTile(texinfo, dest, src, clipBox, 1.0f, color, vec4(0.0f), PF_Highlighted | PF_NoSmooth | PF_Masked);
++			DrawTile(texinfo, dest, src, clipBox, 1.0f, color, vec4(0.0f), font->IsNative() ? polyflags : PF_Highlighted | PF_NoSmooth | PF_Masked);
+ 
+ 			curX += glyph.USize;
+ 			maxY = std::max(maxY, glyph.VSize);
+@@ -539,7 +597,7 @@ vec2 RenderSubsystem::GetTextSize(UFont* font, const std::string& text, float sp
+ {
+ 	float x = 0.0f;
+ 	float y = 0.0f;
+-	for (char c : text)
++	for (char32_t c : UFont::Codepoints(text))
+ 	{
+ 		FontGlyph glyph = font->GetGlyph(c);
+ 		x += (float)glyph.USize + spaceX;
+@@ -648,6 +706,156 @@ void RenderSubsystem::DrawTimedemoStats()
+ 	}
+ }
+ 
++void RenderSubsystem::DrawSwitchFpsOverlay()
++{
++#if !defined(FLIPENDO_SWITCH2)
++	return;
++#else
++	using clock = std::chrono::steady_clock;
++	static clock::time_point lastFrame{};
++	static clock::time_point fpsWindowStart{};
++	static int fpsWindowFrames = 0;
++	static int shownFps = 0;
++	static float frameMs[120] = {};
++	static int frameCount = 0;
++	static int frameNext = 0;
++
++	const clock::time_point now = clock::now();
++	float ms = 0.0f;
++	if (lastFrame.time_since_epoch().count() != 0)
++		ms = std::chrono::duration<float, std::milli>(now - lastFrame).count();
++	lastFrame = now;
++	if (ms < 0.0f)
++		ms = 0.0f;
++	if (ms > 250.0f)
++		ms = 250.0f;
++
++	if (ms > 0.0f)
++	{
++		frameMs[frameNext] = ms;
++		frameNext = (frameNext + 1) % 120;
++		if (frameCount < 120)
++			frameCount++;
++	}
++
++	if (fpsWindowStart.time_since_epoch().count() == 0)
++		fpsWindowStart = now;
++	if (ms > 0.0f)
++		fpsWindowFrames++;
++	const float windowSec = std::chrono::duration<float>(now - fpsWindowStart).count();
++	if (windowSec >= 0.25f && fpsWindowFrames > 0)
++	{
++		shownFps = (int)(fpsWindowFrames / windowSec + 0.5f);
++		fpsWindowFrames = 0;
++		fpsWindowStart = now;
++	}
++
++	// HP1 never assigns Canvas.MedFont or Canvas.SmallFont. DrawText then draws nothing, so the
++	// overlay digits are 5x7 blocks that do not depend on a game font.
++	static const uint8_t digitRows[12][7] = {
++		{ 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E },
++		{ 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E },
++		{ 0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F },
++		{ 0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E },
++		{ 0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02 },
++		{ 0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E },
++		{ 0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E },
++		{ 0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 },
++		{ 0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E },
++		{ 0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++	};
++
++	char fpsText[32];
++	char msText[32];
++	std::snprintf(fpsText, sizeof(fpsText), "%d", shownFps);
++	std::snprintf(msText, sizeof(msText), "%.1f", ms);
++	const float pixel = 2.0f;
++	const float textH = 7.0f * pixel;
++	const float panelX = 8.0f;
++	const float panelY = 8.0f;
++	const float panelW = 208.0f;
++	const float graphH = 48.0f;
++	const float panelH = 10.0f + textH * 2.0f + 8.0f + graphH + 6.0f;
++	const float graphX = panelX + 6.0f;
++	const float graphY = panelY + 8.0f + textH * 2.0f + 4.0f;
++	const float graphW = panelW - 12.0f;
++	const float graphScaleMs = 50.0f;
++	const float scale = Canvas.uiscale;
++
++	auto fillRect = [&](vec4 color, float x0, float y0, float x1, float y1)
++	{
++		Device->Draw2DPoint(&Canvas.Frame, color, 0, x0 * scale, y0 * scale, x1 * scale, y1 * scale, 1.0f);
++	};
++
++	fillRect(vec4(0.02f, 0.02f, 0.02f, 1.0f), panelX, panelY, panelX + panelW, panelY + panelH);
++	fillRect(vec4(0.08f, 0.08f, 0.08f, 1.0f), graphX, graphY, graphX + graphW, graphY + graphH);
++
++	const float guide16 = graphY + graphH - (16.7f / graphScaleMs) * graphH;
++	const float guide33 = graphY + graphH - (33.3f / graphScaleMs) * graphH;
++	Draw2DLine(vec4(0.35f, 0.75f, 0.35f, 1.0f), 0, vec3(graphX, guide16, 1.0f), vec3(graphX + graphW, guide16, 1.0f), true);
++	Draw2DLine(vec4(0.85f, 0.7f, 0.2f, 1.0f), 0, vec3(graphX, guide33, 1.0f), vec3(graphX + graphW, guide33, 1.0f), true);
++
++	const int bars = frameCount;
++	const float barW = bars > 0 ? graphW / (float)120 : 1.0f;
++	for (int i = 0; i < bars; i++)
++	{
++		const int index = (frameNext - bars + i + 120) % 120;
++		float sample = frameMs[index];
++		if (sample > graphScaleMs)
++			sample = graphScaleMs;
++		const float barH = std::max((sample / graphScaleMs) * graphH, 1.0f);
++		const float x = graphX + (float)i * (graphW / 120.0f);
++		vec4 color(0.35f, 0.9f, 0.4f, 1.0f);
++		if (frameMs[index] > 33.3f)
++			color = vec4(0.95f, 0.25f, 0.2f, 1.0f);
++		else if (frameMs[index] > 20.0f)
++			color = vec4(0.95f, 0.8f, 0.2f, 1.0f);
++		fillRect(color, x, graphY + graphH - barH, x + std::max(barW, 1.0f), graphY + graphH);
++	}
++
++	auto drawDigits = [&](const char* text, float x, float y, vec4 color)
++	{
++		for (const char* p = text; *p; ++p)
++		{
++			int glyph = 11;
++			if (*p >= '0' && *p <= '9')
++				glyph = *p - '0';
++			else if (*p == '.')
++				glyph = 10;
++			else if (*p == ' ')
++			{
++				x += 4.0f * pixel;
++				continue;
++			}
++			else
++			{
++				x += 6.0f * pixel;
++				continue;
++			}
++			for (int row = 0; row < 7; row++)
++			{
++				uint8_t bits = digitRows[glyph][row];
++				for (int col = 0; col < 5; col++)
++				{
++					if (bits & (0x10 >> col))
++					{
++						const float x0 = x + (float)col * pixel;
++						const float y0 = y + (float)row * pixel;
++						fillRect(color, x0, y0, x0 + pixel, y0 + pixel);
++					}
++				}
++			}
++			x += 6.0f * pixel;
++		}
++	};
++
++	drawDigits(fpsText, panelX + 6.0f, panelY + 4.0f, vec4(1.0f, 1.0f, 0.35f, 1.0f));
++	drawDigits(msText, panelX + 6.0f, panelY + 4.0f + textH + 2.0f, vec4(1.0f, 1.0f, 1.0f, 1.0f));
++#endif
++}
++
+ void RenderSubsystem::DrawCollisionDebug()
+ {
+ 	Array<std::string> lines;
+
+diff --git a/SurrealEngine/Render/RenderSubsystem.cpp b/SurrealEngine/Render/RenderSubsystem.cpp
+index f3fcef6d..a6e4e74e 100644
+--- a/SurrealEngine/Render/RenderSubsystem.cpp
++++ b/SurrealEngine/Render/RenderSubsystem.cpp
+@@ -10,8 +10,20 @@
+ #include "Packages/Engine/Resources/UPalette.h"
+ #include "Packages/Engine/Resources/Level/UModel.h"
+ #include "Packages/Engine/Resources/Level/UPolys.h"
++#include "Packages/Engine/Resources/Level/ULevel.h"
++#include "Packages/Engine/Resources/Textures/UTexture.h"
++#include "Packages/Engine/Resources/USound.h"
++#include "Packages/Engine/Resources/Mesh/UMesh.h"
++#include "Packages/Engine/Actors/UActor.h"
++#include "Packages/Engine/Actors/Brush/UMover.h"
++#include "Packages/Engine/Actors/Info/UZoneInfo.h"
++#include "Packages/Engine/Actors/Info/ULevelInfo.h"
++#include "Package/Package.h"
++#include "Package/PackageManager.h"
+ #include "VM/ScriptCall.h"
+ #include "Engine.h"
++#include "KW.h"
++#include <surrealwidgets/switch_startup_log.h>
+ 
+ RenderSubsystem::RenderSubsystem(RenderDevice* renderdevice) : Device(renderdevice)
+ {
+@@ -32,7 +44,13 @@ void RenderSubsystem::DrawGame(float levelTimeElapsed)
+ 	vec3 flashFog = vec3(0.0f, 0.0f, 0.0f);
+ 
+ 	UPlayerPawn* player = UObject::TryCast<UPlayerPawn>(engine->CameraActor);
+-	if (player)
++	if (engine->LaunchInfo.IsKnowWonder()) // HP1 has no FlashScale; FlashFog.W is the brightness
++	{
++		// The flash is the viewport's player's, not the view target's (HP1 views through a camera actor)
++		if (engine->viewport && engine->viewport->Actor())
++			KW::ViewFlashParams(engine->viewport->Actor(), flashScale, flashFog);
++	}
++	else if (player)
+ 	{
+ 		flashScale = player->FlashScale();
+ 		flashFog = player->FlashFog();
+@@ -54,8 +72,18 @@ void RenderSubsystem::DrawGame(float levelTimeElapsed)
+ 	}
+ 
+ 	PostRender();
++	if (SwitchStartupSaveDrawTrace())
++		SwitchStartupLog("save draw unlock");
+ 
+ 	Device->Unlock(true);
++	if (SwitchStartupSaveDrawTrace())
++		SwitchStartupLog("save draw unlock done");
++
++	// HP1_SHOTS debug screenshots: ReadPixels needs the frame finished (render pass ended, scene copied for postprocess)
++	if (engine->LaunchInfo.IsKnowWonder())
++		KW::OnFrameRendered(Device);
++	if (SwitchStartupSaveDrawTrace())
++		SwitchStartupLog("save draw frame done");
+ }
+ 
+ void RenderSubsystem::DrawEditorViewport()
+@@ -151,4 +179,198 @@ void RenderSubsystem::OnMapLoaded()
+ {
+ 	Device->Flush(true);
+ 	engine->Level->Light.OnMapLoaded();
++
++#if defined(FLIPENDO_SWITCH2)
++	// Surfaces, meshes, and sounds are otherwise first loaded, lightmapped, and uploaded on the
++	// frame they become visible or play. That is the look-up stall, the cast stall, and the
++	// cutscene-camera stall. Do that work here, while the loading path is still running.
++	if (!engine->Level || !engine->Level->Model || !Device)
++		return;
++
++	UModel* model = engine->Level->Model;
++	engine->Level->Light.BeginFrame();
++
++	auto zoneActorFor = [&](int zoneIndex) -> UZoneInfo*
++	{
++		if (zoneIndex < 0 || (size_t)zoneIndex >= model->Zones.size())
++			return engine->LevelInfo;
++		return engine->GetZoneActor(zoneIndex);
++	};
++
++	auto precacheTexture = [&](UTexture* texture, uint32_t polyFlags)
++	{
++		if (!texture)
++			return;
++		texture->LoadNow();
++		UTexture* anim = texture->GetAnimTexture();
++		if (!anim)
++			return;
++		anim->LoadNow();
++		UpdateTexture(anim);
++		TextureInfo info;
++		UpdateTextureInfo(info, anim);
++		if (info.NumMips > 0)
++			Device->PrecacheTexture(info, polyFlags);
++	};
++
++	auto precacheLightAndFog = [&](BspSurface& surface, UZoneInfo* zoneActor)
++	{
++		if (!zoneActor || (surface.PolyFlags & PF_Unlit) != 0 || surface.LightMap < 0)
++			return;
++		TextureInfo lightmap = engine->Level->Light.GetLevelLightmap(surface, zoneActor, model);
++		if (lightmap.NumMips > 0)
++			Device->PrecacheTexture(lightmap, 0);
++		TextureInfo fogmap = engine->Level->Light.GetLevelFogmap(surface, zoneActor, model);
++		if (fogmap.NumMips > 0 && fogmap.Mips && !fogmap.Mips[0].Data.empty())
++			Device->PrecacheTexture(fogmap, 0);
++	};
++
++	for (size_t i = 0; i < model->Surfaces.size(); i++)
++	{
++		BspSurface& surface = model->Surfaces[i];
++		precacheTexture(surface.Material, surface.PolyFlags);
++		if (surface.Material)
++		{
++			precacheTexture(surface.Material->DetailTexture(), surface.PolyFlags);
++			precacheTexture(surface.Material->MacroTexture(), surface.PolyFlags);
++		}
++	}
++
++	// Draw uses Zone1 from the front and Zone0 from the back. A turn or a cutscene
++	// camera can reveal the other side, so both lightmap cache keys are built here.
++	for (const BspNode& node : model->Nodes)
++	{
++		if (node.Surf < 0 || (size_t)node.Surf >= model->Surfaces.size())
++			continue;
++		BspSurface& surface = model->Surfaces[node.Surf];
++		precacheLightAndFog(surface, zoneActorFor(node.Zone1));
++		if (node.Zone0 != node.Zone1)
++			precacheLightAndFog(surface, zoneActorFor(node.Zone0));
++	}
++
++	// BSP fogmaps are keyed by the camera zone, which changes when the cutscene camera takes over.
++	UZoneInfo* cameraZone = nullptr;
++	if (engine->CameraActor)
++		cameraZone = engine->CameraActor->Region().Zone;
++	if (!cameraZone)
++		cameraZone = engine->LevelInfo;
++	for (size_t i = 0; i < model->Surfaces.size(); i++)
++	{
++		TextureInfo fogmap = engine->Level->Light.GetLevelFogmap(model->Surfaces[i], cameraZone, model);
++		if (fogmap.NumMips > 0 && fogmap.Mips && !fogmap.Mips[0].Data.empty())
++			Device->PrecacheTexture(fogmap, 0);
++	}
++
++	for (UActor* actor : engine->Level->Actors)
++	{
++		if (!actor)
++			continue;
++		precacheTexture(actor->Skin(), 0);
++		precacheTexture(actor->Sprite(), 0);
++		precacheTexture(actor->Texture(), 0);
++		auto skins = actor->MultiSkins();
++		for (int s = 0; s < 8; s++)
++			precacheTexture(skins[s], 0);
++		if (UMesh* mesh = actor->Mesh())
++		{
++			mesh->LoadNow();
++			for (UTexture* texture : mesh->Textures)
++				precacheTexture(texture, 0);
++		}
++		if (UMover* mover = UObject::TryCast<UMover>(actor))
++		{
++			UModel* brush = mover->Brush();
++			if (!brush || !brush->Polys)
++				continue;
++			UZoneInfo* moverZone = mover->Region().Zone;
++			if (!moverZone)
++				moverZone = engine->LevelInfo;
++			for (const Poly& poly : brush->Polys->Polys)
++			{
++				precacheTexture(poly.Texture, poly.PolyFlags);
++				if (poly.Texture)
++				{
++					precacheTexture(poly.Texture->DetailTexture(), poly.PolyFlags);
++					precacheTexture(poly.Texture->MacroTexture(), poly.PolyFlags);
++				}
++				if ((poly.PolyFlags & PF_Unlit) == 0)
++				{
++					TextureInfo lightmap = engine->Level->Light.GetMoverLightmap(mover, poly, moverZone, brush);
++					if (lightmap.NumMips > 0)
++						Device->PrecacheTexture(lightmap, 0);
++					TextureInfo fogmap = engine->Level->Light.GetMoverFogmap(mover, poly, moverZone, brush);
++					if (fogmap.NumMips > 0 && fogmap.Mips && !fogmap.Mips[0].Data.empty())
++						Device->PrecacheTexture(fogmap, 0);
++				}
++			}
++		}
++	}
++
++	auto precachePackageAssets = [&](Package* package)
++	{
++		if (!package)
++			return;
++		package->LoadAll();
++		for (UTexture* texture : package->GetAllObjects<UTexture>())
++			precacheTexture(texture, 0);
++		for (UMesh* mesh : package->GetAllObjects<UMesh>())
++		{
++			if (!mesh)
++				continue;
++			mesh->LoadNow();
++			for (UTexture* texture : mesh->Textures)
++				precacheTexture(texture, 0);
++		}
++		for (USound* sound : package->GetAllObjects<USound>())
++		{
++			if (!sound)
++				continue;
++			sound->LoadNow();
++			sound->CheckSoundSamples();
++		}
++	};
++	precachePackageAssets(engine->LevelPackage);
++	if (engine->LaunchInfo.IsHarryPotter1())
++	{
++		// spellnone inherits baseSpell's LT_Steady light and spawns HPParticle.Flip_fly.
++		// The fly textures live in HP_FX / Particles, and the cast sounds live in magic_sfx.
++		// Those packages are otherwise opened, decoded, and uploaded on the cast frame.
++		static const char* spellPackages[] = { "HPBase", "HPParticle", "HP_FX", "Particles", "magic_sfx" };
++		for (const char* name : spellPackages)
++		{
++			try
++			{
++				precachePackageAssets(engine->packages->GetPackage(name));
++			}
++			catch (...)
++			{
++			}
++		}
++		// spellFlip.PlayIncantateSound picks a Har_inc line from HPSounds. Those clips are
++		// otherwise opened and decoded on the cast frame. HPSounds also holds hundreds of
++		// other sounds, so only the incantation group is decoded here.
++		try
++		{
++			Package* hpSounds = engine->packages->GetPackage("HPSounds");
++			if (hpSounds)
++			{
++				hpSounds->LoadAll();
++				for (USound* sound : hpSounds->GetAllObjects<USound>())
++				{
++					if (!sound || !sound->Outer() || sound->Outer()->Name != "Har_inc")
++						continue;
++					sound->LoadNow();
++					sound->CheckSoundSamples();
++				}
++			}
++		}
++		catch (...)
++		{
++		}
++	}
++
++	// Vulkan Flush clears the texture cache. The uploads above are still pending, and the
++	// first gameplay frame submits them. Flushing here would throw that cache away, so the
++	// first cast and the first look at a new wall would upload the same textures again.
++#endif
+ }
+
+diff --git a/SurrealEngine/Render/RenderSubsystem.h b/SurrealEngine/Render/RenderSubsystem.h
+index cd5eb208..79685e1c 100644
+--- a/SurrealEngine/Render/RenderSubsystem.h
++++ b/SurrealEngine/Render/RenderSubsystem.h
+@@ -23,6 +23,7 @@ public:
+ 	void DrawVideoFrame(TextureInfo* frame, TextureInfo* background);
+ 
+ 	void DrawGame(float levelTimeElapsed);
++	void DrawLevelInfo(const std::string& levelEnterText);
+ 	void OnMapLoaded();
+ 
+ 	void DrawActor(UActor* actor, bool WireFrame, bool ClearZ);
+@@ -95,6 +96,7 @@ private:
+ 	void PostRender();
+ 	void PostRenderFlash();
+ 	void DrawTimedemoStats();
++	void DrawSwitchFpsOverlay();
+ 	void DrawCollisionDebug();
+ 	void DrawTile(TextureInfo& texinfo, const Rectf& dest, const Rectf& src, const Rectf& clipBox, float Z, vec4 color, vec4 fog, uint32_t flags);
+ 
+@@ -106,7 +108,7 @@ private:
+ 
+ 	struct
+ 	{
+-		int uiscale = 1;
++		float uiscale = 1.0f; // float, HP1 uses a fractional UI scale
+ 		int fps = 0;
+ 		int framesDrawn = 0;
+ 		uint64_t startFPSTime = 0;
+
+diff --git a/SurrealEngine/Render/VisibleActor.cpp b/SurrealEngine/Render/VisibleActor.cpp
+index 984fdbfc..e3ab5663 100644
+--- a/SurrealEngine/Render/VisibleActor.cpp
++++ b/SurrealEngine/Render/VisibleActor.cpp
+@@ -9,10 +9,13 @@
+ #include "Packages/Engine/Actors/Pawn/UPawn.h"
+ #include "Packages/Engine/Actors/Pawn/UPlayerPawn.h"
+ #include "Packages/Engine/Actors/Brush/UMover.h"
++#include "Engine.h"
++#include "KW.h"
+ 
+ void VisibleActor::Process(VisibleFrame* frame, UActor* actor)
+ {
+-	if (actor->bCorona())
++	// HP1 gathers coronas from the lights around the camera instead (KW::DrawCoronas)
++	if (actor->bCorona() && !engine->LaunchInfo.IsKnowWonder())
+ 	{
+ 		if (engine->LaunchInfo.IsDeusEx())
+ 		{
+@@ -56,6 +59,17 @@ void VisibleActor::Process(VisibleFrame* frame, UActor* actor)
+ 	if (!frame->Clipper.IsAABBVisible(actor->BspInfo.BoundingBox))
+ 		return;
+ 
++	// A reflection doesn't show what is behind the mirror. The clipper only culls BSP surfaces by the mirror's plane and
++	// the GPU doesn't clip, so an actor wholly behind it (the mirror's own mover) would cover the reflection.
++	if (frame->MirrorFlag && frame->PortalDepth > 0)
++	{
++		const BBox& box = actor->BspInfo.BoundingBox;
++		const vec4& plane = frame->PortalPlane;
++		float maxDist = plane.w + std::max(plane.x * box.min.x, plane.x * box.max.x) + std::max(plane.y * box.min.y, plane.y * box.max.y) + std::max(plane.z * box.min.z, plane.z * box.max.z);
++		if (maxDist < 1.0f)
++			return;
++	}
++
+ 	EDrawType dt = (EDrawType)actor->DrawType();
+ 	if (dt == DT_Mesh && actor->Mesh())
+ 	{
+@@ -70,6 +84,13 @@ void VisibleActor::Process(VisibleFrame* frame, UActor* actor)
+ 		frame->Actors.push_back(*this);
+ 	}
+ 	else if (dt == DT_Brush && actor->Brush() && UActor::TryCast<UMover>(actor))
++	{
++		VisibleBrush::AddMirrorPortals(frame, UActor::Cast<UMover>(actor));
++		Type = dt;
++		Actor = actor;
++		frame->Actors.push_back(*this);
++	}
++	else if (dt == 8 && engine->LaunchInfo.IsKnowWonder()) // DT_Particles (ParticleFX)
+ 	{
+ 		Type = dt;
+ 		Actor = actor;
+@@ -103,6 +124,11 @@ void VisibleActor::DrawOpaque(VisibleFrame* frame)
+ 			frame->Translucents.emplace_back(*this, dot(v, v));
+ 		}
+ 	}
++	else if (Type == 8) // DT_Particles are drawn in the translucent pass
++	{
++		vec3 v = Actor->Location() - frame->ViewLocation.xyz();
++		frame->Translucents.emplace_back(*this, dot(v, v));
++	}
+ }
+ 
+ void VisibleActor::DrawTranslucent(VisibleFrame* frame)
+@@ -122,4 +148,8 @@ void VisibleActor::DrawTranslucent(VisibleFrame* frame)
+ 		VisibleBrush visbrush;
+ 		visbrush.Draw(frame, Actor, true);
+ 	}
++	else if (Type == 8) // DT_Particles (ParticleFX)
++	{
++		KW::DrawParticleSystem(frame, Actor);
++	}
+ }
+
+diff --git a/SurrealEngine/Render/VisibleBrush.cpp b/SurrealEngine/Render/VisibleBrush.cpp
+index 823eb35f..ee510450 100644
+--- a/SurrealEngine/Render/VisibleBrush.cpp
++++ b/SurrealEngine/Render/VisibleBrush.cpp
+@@ -20,25 +20,47 @@ bool VisibleBrush::Draw(VisibleFrame* frame, UActor* actor, bool translucentPass
+ 	engine->render->Stats.Actors++;
+ 
+ 	UModel* brush = mover->Brush();
+-	const vec3& location = mover->Location();
+ 	SceneNode brushframe = frame->Frame;
+ 
+ 	engine->Level->Light.UpdateLightList(mover);
+ 
+-	brushframe.ObjectToWorld = mat4::translate(location) * Coords::Rotation(mover->Rotation()).ToMatrix() * mat4::scale(mover->MainScale().Scale) * mat4::translate(-mover->PrePivot());
++	brushframe.ObjectToWorld = BrushToWorld(mover);
+ 
+ 	frame->Device->SetSceneNode(&brushframe);
+ 	bool needTranslucentPass = false;
+ 
++	// A brush polygon is one-sided like a BSP surface: only drawn from in front of its plane, unless PF_TwoSided.
++	// Drawing both sides showed a mover's back faces through its masked front (Lev_Tut1b's portcullis: the plank back
++	// face filled the gate's holes and hid the doors behind it).
++	// The reflected camera in a mirror (Lev4_Sneak2's Mirror of Erised: James and Lily are a polygon in front of the
++	// glass facing it, seen only in the reflection)
++	vec3 viewLocation = frame->EyeLocation();
++	auto facesView = [&](const Poly& poly)
++	{
++		uint32_t flags = poly.PolyFlags | (poly.Texture ? poly.Texture->PolyFlags() : 0);
++		if ((flags & PF_TwoSided) || engine->getEditorMode())
++			return true;
++		vec3 point = (brushframe.ObjectToWorld * vec4(poly.Base, 1.0f)).xyz();
++		vec3 normal = (brushframe.ObjectToWorld * vec4(poly.Normal, 0.0f)).xyz();
++		return dot(viewLocation - point, normal) > 0.0f;
++	};
++	// A mirror polygon is a portal of the frame (AddMirrorPortals), drawn by DrawPortals instead. A translucent one is
++	// drawn over its reflection too, as a translucent BSP mirror is (Lev5_Final's Mirror0: its MirrorMain2 frost
++	// shows it white-grey; without it the mirror showed a clear reflection)
++	auto isMirror = [&](const Poly& poly)
++	{
++		uint32_t flags = poly.PolyFlags | (poly.Texture ? poly.Texture->PolyFlags() : 0);
++		return IsMirrorPortal(frame, flags) && (flags & (PF_Translucent | PF_Modulated)) == 0;
++	};
+ 	for (const Poly& poly : brush->Polys->Polys)
+ 	{
+-		if (DrawBrushPoly(frame, brush, poly, 0, mover, translucentPass))
++		if (facesView(poly) && !isMirror(poly) && DrawBrushPoly(frame, brush, poly, 0, mover, translucentPass))
+ 			needTranslucentPass = true;
+ 	}
+ 
+ 	for (const Poly& poly : brush->Polys->Polys)
+ 	{
+-		if (DrawBrushPoly(frame, brush, poly, 1, mover, translucentPass))
++		if (facesView(poly) && !isMirror(poly) && DrawBrushPoly(frame, brush, poly, 1, mover, translucentPass))
+ 			needTranslucentPass = true;
+ 	}
+ 
+@@ -46,9 +68,106 @@ bool VisibleBrush::Draw(VisibleFrame* frame, UActor* actor, bool translucentPass
+ 	return needTranslucentPass;
+ }
+ 
++mat4 VisibleBrush::BrushToWorld(UMover* mover)
++{
++	return mat4::translate(mover->Location()) * Coords::Rotation(mover->Rotation()).ToMatrix() * mat4::scale(mover->MainScale().Scale) * mat4::translate(-mover->PrePivot());
++}
++
++// Mirrors are only followed from the main view, as VisibleFrame::ProcessNodeSurface does for BSP mirrors
++bool VisibleBrush::IsMirrorPortal(VisibleFrame* frame, uint32_t polyFlags)
++{
++	return (polyFlags & PF_Mirrored) && frame->PortalDepth == 0 && !engine->getEditorMode();
++}
++
++// UE1 inserts mover polygons into the level's BSP every frame, so a mirrored polygon on a mover reflects like a
++// mirrored wall. Here movers are drawn as actors, so their mirror polygons are added as portals separately (HP1's
++// Lev_Tut3: the mirror in the Alohomora room is the Mirror1 mover, which swings open; without this it drew its
++// texture, dark under the translucent MirrorBlur pane in front of it).
++void VisibleBrush::AddMirrorPortals(VisibleFrame* frame, UMover* mover)
++{
++	if (frame->PortalDepth != 0 || engine->getEditorMode())
++		return;
++
++	UModel* brush = mover->Brush();
++	if (!brush || !brush->Polys)
++		return;
++
++	mat4 objectToWorld;
++	bool transformReady = false;
++	vec3 viewLocation = frame->ViewLocation.xyz();
++	const Array<Poly>& polys = brush->Polys->Polys;
++	for (int i = 0; i < (int)polys.size(); i++)
++	{
++		const Poly& poly = polys[i];
++		if (!IsMirrorPortal(frame, poly.PolyFlags | (poly.Texture ? poly.Texture->PolyFlags() : 0)) || poly.Vertices.size() < 3)
++			continue;
++
++		if (!transformReady)
++		{
++			objectToWorld = BrushToWorld(mover);
++			transformReady = true;
++		}
++
++		vec3 base = (objectToWorld * vec4(poly.Base, 1.0f)).xyz();
++		vec3 normal = normalize((objectToWorld * vec4(poly.Normal, 0.0f)).xyz());
++		if (dot(viewLocation - base, normal) <= 0.0f)
++			continue;
++
++		int numverts = (int)poly.Vertices.size();
++		vec3* points = engine->render->GetTempVertexBuffer(numverts);
++		for (int j = 0; j < numverts; j++)
++			points[j] = (objectToWorld * vec4(poly.Vertices[j], 1.0f)).xyz();
++
++		Array<PortalSpan> spans = frame->Clipper.CheckPortal(points, numverts);
++		if (spans.empty())
++			continue;
++
++		VisiblePortal portal;
++		portal.Mover = mover;
++		portal.MoverPoly = i;
++		portal.MirrorBase = base;
++		portal.MirrorNormal = normal;
++		portal.Spans = std::move(spans);
++		frame->Portals.push_back(std::move(portal));
++	}
++}
++
++// Fills the depth buffer where the mirror polygon is, after its reflection was drawn
++void VisibleBrush::DrawMirrorSeal(VisibleFrame* frame, UMover* mover, int polyIndex)
++{
++	const Poly& poly = mover->Brush()->Polys->Polys[polyIndex];
++
++	SceneNode brushframe = frame->Frame;
++	brushframe.ObjectToWorld = BrushToWorld(mover);
++	frame->Device->SetSceneNode(&brushframe);
++
++	UTexture* tex = poly.Texture ? poly.Texture->GetAnimTexture() : engine->LevelInfo->DefaultTexture();
++	TextureInfo texture;
++	engine->render->UpdateTexture(tex);
++	engine->render->UpdateTextureInfo(texture, poly, tex, 0.0f, 0.0f);
++
++	SurfaceInfo surfaceinfo;
++	surfaceinfo.PolyFlags = PF_Occlude | PF_Invisible;
++	surfaceinfo.Texture = &texture;
++
++	SurfaceFacet facet;
++	facet.MapCoords.Origin = poly.Base;
++	facet.MapCoords.XAxis = poly.TextureU;
++	facet.MapCoords.YAxis = poly.TextureV;
++	facet.Vertices = const_cast<vec3*>(poly.Vertices.data());
++	facet.VertexCount = (int)poly.Vertices.size();
++	frame->Device->DrawComplexSurface(&brushframe, surfaceinfo, facet);
++
++	frame->Device->SetSceneNode(&frame->Frame);
++}
++
+ bool VisibleBrush::DrawBrushPoly(VisibleFrame* frame, UModel* model, const Poly& poly, int pass, UMover* mover, bool translucentPass)
+ {
++	// The texture's own flags count like the polygon's, as for BSP surfaces (VisibleFrame::ProcessNode). Without them
++	// a masked texture on a mover drew its holes black (Lev_Tut1b's portcullis in front of a star).
+ 	uint32_t PolyFlags = poly.PolyFlags;
++	if (poly.Texture)
++		PolyFlags |= poly.Texture->PolyFlags();
+ 
+ 	if (!engine->getEditorMode() && PolyFlags & PolyFlags::PF_Invisible)
+ 		return false;
+@@ -102,6 +221,14 @@ bool VisibleBrush::DrawBrushPoly(VisibleFrame* frame, UModel* model, const Poly&
+ 
+ 	int numverts = (int)poly.Vertices.size();
+ 	const vec3* points = poly.Vertices.data();
++	// A reflection flips the winding: reverse the vertices as VisibleNode does for BSP surfaces, or the polygon is culled
++	if (frame->MirrorFlag)
++	{
++		vec3* reversed = engine->render->GetTempVertexBuffer(numverts);
++		for (int j = 0; j < numverts; j++)
++			reversed[numverts - 1 - j] = poly.Vertices[j];
++		points = reversed;
++	}
+ 
+ 	SurfaceFacet facet;
+ 	facet.MapCoords.Origin = poly.Base;
+
+diff --git a/SurrealEngine/Render/VisibleBrush.h b/SurrealEngine/Render/VisibleBrush.h
+index 36448a66..3f69fb58 100644
+--- a/SurrealEngine/Render/VisibleBrush.h
++++ b/SurrealEngine/Render/VisibleBrush.h
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include "Math/mat.h"
++
+ class VisibleFrame;
+ class UActor;
+ class UModel;
+@@ -11,6 +13,12 @@ class VisibleBrush
+ public:
+ 	bool Draw(VisibleFrame* frame, UActor* actor, bool translucentPass);
+ 
++	// Mirror polygons (PF_Mirrored) facing the view become mirror portals of the frame, like mirrored BSP surfaces
++	static void AddMirrorPortals(VisibleFrame* frame, UMover* mover);
++	static void DrawMirrorSeal(VisibleFrame* frame, UMover* mover, int polyIndex);
++
+ private:
++	static mat4 BrushToWorld(UMover* mover);
++	static bool IsMirrorPortal(VisibleFrame* frame, uint32_t polyFlags);
+ 	bool DrawBrushPoly(VisibleFrame* frame, UModel* model, const Poly& poly, int pass, UMover* mover, bool translucentPass);
+ };
+
+diff --git a/SurrealEngine/Render/VisibleFrame.cpp b/SurrealEngine/Render/VisibleFrame.cpp
+index 818aa65d..9a90726b 100644
+--- a/SurrealEngine/Render/VisibleFrame.cpp
++++ b/SurrealEngine/Render/VisibleFrame.cpp
+@@ -2,6 +2,7 @@
+ #include "Precomp.h"
+ #include "VisibleFrame.h"
+ #include "VisibleCorona.h"
++#include "VisibleBrush.h"
+ #include "RenderSubsystem.h"
+ #include "RenderDevice/RenderDevice.h"
+ #include "Packages/Engine/UViewport.h"
+@@ -10,6 +11,10 @@
+ #include "Packages/Engine/Actors/Info/USkyZoneInfo.h"
+ #include "Packages/Engine/Actors/Info/ULevelInfo.h"
+ #include "Packages/Extension/Windows/TabGroup/URootWindow.h"
++#include "Engine.h"
++#include "VM/ScriptCall.h"
++#include "KW.h"
++#include "HP2.h"
+ 
+ void VisibleFrame::Process(const vec3& location, const mat4& worldToView, const Coords& viewRotation, bool mirrorFlag, int portalDepth, const Array<PortalSpan>& portalSpans, const vec4& portalPlane)
+ {
+@@ -19,9 +24,21 @@ void VisibleFrame::Process(const vec3& location, const mat4& worldToView, const
+ 	FrameCounter = engine->render->FrameCounter++;
+ 	MirrorFlag = mirrorFlag;
+ 	PortalDepth = portalDepth;
++	PortalPlane = portalPlane;
+ 
+ 	SetupSceneFrame(worldToView);
+ 
++	// A mirror on a mover reflects only what is in front of it. The clipper culls BSP surfaces by the plane, but
++	// whatever crosses it (walls beside the mirror, actors) is drawn whole, and its part behind the mirror covers the
++	// reflection when the camera is close. The device clips every vertex by NearClip (view space) instead.
++	if (mirrorFlag && portalDepth > 0 && (portalPlane.x != 0.0f || portalPlane.y != 0.0f || portalPlane.z != 0.0f))
++	{
++		vec3 n = portalPlane.xyz();
++		vec3 p = (Frame.WorldToView * vec4(n * -portalPlane.w, 1.0f)).xyz();
++		vec3 nv = normalize((Frame.WorldToView * vec4(n, 0.0f)).xyz());
++		Frame.NearClip = vec4(nv, -dot(p, nv));
++	}
++
+ 	Clipper.numDrawSpans = 0;
+ 	Clipper.numSurfs = 0;
+ 	Clipper.numTris = 0;
+@@ -29,6 +46,8 @@ void VisibleFrame::Process(const vec3& location, const mat4& worldToView, const
+ 
+ 	ViewLocation = vec4(location, 1.0f);
+ 	ViewZone = FindZoneAt(location);
++	if (engine->LaunchInfo.IsHarryPotter2())
++		HP2::MarkLumosSurfaces(ViewZone);
+ 	//ViewZoneMask = ViewZone ? 1ULL << ViewZone : -1;
+ 	ViewRotation = viewRotation;
+ 
+@@ -38,9 +57,18 @@ void VisibleFrame::Process(const vec3& location, const mat4& worldToView, const
+ 	Coronas.clear();
+ 	Portals.clear();
+ 
++	if (engine->LaunchInfo.IsKnowWonder())
++		KW::UpdateActorShadows(this);
++
+ 	ProcessNode(&engine->Level->Model->Nodes[0]);
+ }
+ 
++vec3 VisibleFrame::EyeLocation() const
++{
++	const mat4& m = Frame.WorldToView;
++	return mat3::inverse(mat3(m)) * -vec3(m.matrix[12], m.matrix[13], m.matrix[14]);
++}
++
+ void VisibleFrame::SetupSceneFrame(const mat4& worldToView)
+ {
+ 	Frame.XB = engine->viewport->ViewportX();
+@@ -191,9 +219,18 @@ void VisibleFrame::ProcessNodeSurface(BspNode* node, bool front)
+ 
+ 	VisibleNode info;
+ 	info.Node = node;
+-	info.Front = front;
++	// Whether the camera is in front of this node's own plane (a coplanar node can face the other way): the surface
++	// then takes the front zone (Zone1) for its ambient light and texture panning. ProcessNode's swapFrontAndBack is the
++	// opposite (true when the camera is behind its plane).
++	info.Front = dot(ViewLocation, vec4(node->PlaneX, node->PlaneY, node->PlaneZ, -node->PlaneW)) >= 0.0f;
+ 	info.PolyFlags = PolyFlags;
+ 
++	// A one-sided surface seen from behind is neither drawn nor an occluder, as in UE1's BSP renderer. HP2's PrivetDr
++	// has a lone editor guide plane (greenguide, not invisible on one side) between the title shot's camera and its sky
++	// backdrop: drawn from behind it hid the sky as a dark rectangle behind the Harry Potter logo.
++	if (!info.Front && !(PolyFlags & PF_TwoSided))
++		return;
++
+ 	if (PortalDepth < 4)
+ 	{
+ 		if ((PolyFlags & (PF_FakeBackdrop | PF_Invisible)) == PF_FakeBackdrop)
+@@ -226,12 +263,26 @@ void VisibleFrame::ProcessNodeSurface(BspNode* node, bool front)
+ 		}
+ 		else if (PolyFlags & PF_Portal)
+ 		{
+-			int portalZone = front ? node->Zone1 : node->Zone0;
++			// The zone beyond the portal as seen from the frame's eye: a BSP mirror's frame keeps the real camera as
++			// ViewLocation, on the other side of a portal the reflection looks through (Lev5_Final's Mirror of Erised
++			// looks back into a warp zone)
++			vec3 eye = EyeLocation();
++			bool eyeBehind = dot(vec4(eye, 1.0f), vec4(node->PlaneX, node->PlaneY, node->PlaneZ, -node->PlaneW)) < 0.0f;
++			int portalZone = eyeBehind ? node->Zone1 : node->Zone0;
+ 			if (portalZone > 0)
+ 			{
++				// The other side is transient, so a loaded save has none: generate it when it's missing, as HP1's
++				// renderer does. A warp zone still without one (no OtherSideURL, like Lev5_Final's
++				// MirroredRoomForStoner) is drawn as a plain zone portal.
+ 				UWarpZoneInfo* warpZone = UObject::TryCast<UWarpZoneInfo>(engine->GetZoneActor(portalZone));
+-				if (warpZone)
++				if (warpZone && (!warpZone->OtherSideActor() || !warpZone->OtherSideLevel()))
++					CallEvent(warpZone, "Generate");
++				if (warpZone && warpZone->OtherSideActor() && warpZone->OtherSideLevel())
+ 				{
++					// The clipper only fills polygons wound towards the eye (a mirror frame's are already reversed): a portal
++					// seen from behind (a two-sided one, from the reflected camera) is checked with its vertices reversed
++					if (eyeBehind)
++						std::reverse(points, points + numverts);
+ 					Array<PortalSpan> spans = Clipper.CheckPortal(points, numverts);
+ 					if (!spans.empty())
+ 					{
+@@ -256,15 +307,25 @@ void VisibleFrame::ProcessNodeSurface(BspNode* node, bool front)
+ 		}
+ 		else if (PolyFlags & PF_Mirrored)
+ 		{
+-			if (PortalDepth > 0) // To do: cull backfacing surfaces so we don't need this hack
++			// HP1's renderer reflects below portal depth 3 (Lev5_Final's Mirror of Erised is a mirror seen through a
++			// warp zone). Inside a portal only a mirror facing the frame's eye: a reflection or warp can see the back
++			// of one.
++			if (PortalDepth >= 3)
+ 				return;
++			if (PortalDepth > 0)
++			{
++				UModel* model = engine->Level->Model;
++				const BspSurface& surface = model->Surfaces[node->Surf];
++				if (dot(EyeLocation() - model->Points[surface.pBase], model->Vectors[surface.vNormal]) <= 0.0f)
++					return;
++			}
+ 
+ 			Array<PortalSpan> spans = Clipper.CheckPortal(points, numverts);
+ 			if (!spans.empty())
+ 			{
+ 				for (auto& p : Portals)
+ 				{
+-					if (!p.WarpZone && !p.SkyZone) // To do: how do we best merge mirrors using the same plane?
++					if (!p.WarpZone && !p.SkyZone && !p.Mover) // To do: how do we best merge mirrors using the same plane?
+ 					{
+ 						p.Nodes.push_back(info);
+ 						p.Spans.insert(p.Spans.end(), spans.begin(), spans.end());
+@@ -308,6 +369,13 @@ void VisibleFrame::ProcessNodeSurface(BspNode* node, bool front)
+ 
+ void VisibleFrame::SortTranslucent()
+ {
++	// HP1 draws translucents back to front, so a modulated sprite behind a translucent particle system doesn't
++	// darken it (the spell lesson's SpellBlackboard turned the template spiral red).
++	if (engine->LaunchInfo.IsKnowWonder())
++	{
++		std::sort(Translucents.begin(), Translucents.end(), [](const VisibleTranslucent& a, const VisibleTranslucent& b) { return a.DistSqr > b.DistSqr; });
++		return;
++	}
+ 	std::sort(Translucents.begin(), Translucents.end(), [](const VisibleTranslucent& a, const VisibleTranslucent& b) { return a.DistSqr < b.DistSqr; });
+ }
+ 
+@@ -354,6 +422,12 @@ void VisibleFrame::DrawCoronas()
+ 	frame2d.WorldToView = mat4::identity();
+ 	Device->SetSceneNode(&frame2d);
+ 
++	if (engine->LaunchInfo.IsKnowWonder())
++	{
++		KW::DrawCoronas(this);
++		return;
++	}
++
+ 	for (VisibleCorona &corona : Coronas)
+ 		corona.Draw(this);
+ }
+@@ -381,6 +455,12 @@ void VisibleFrame::DrawTranslucent()
+ 
+ void VisibleFrame::DrawPortals()
+ {
++	// A portal's frame isn't cut to its spans on the GPU: its polygons are drawn whole, over whatever an earlier portal
++	// drew there (the depth buffer is cleared between portals). The sky is the far background, so its frames go
++	// first: drawn after a mirror's reflection, the sky dome covered the reflection, and HP2's PrivetDr bedroom
++	// mirror, seen from the side, showed the night sky over half the room it reflects.
++	std::stable_partition(Portals.begin(), Portals.end(), [](const VisiblePortal& p) { return p.SkyZone != nullptr; });
++
+ 	for (VisiblePortal& portal : Portals)
+ 	{
+ 		// BspClipper requires the visible spans list to be sorted
+@@ -403,14 +483,16 @@ void VisibleFrame::DrawPortals()
+ 		else if (portal.WarpZone)
+ 		{
+ 			// Warp camera
+-			vec3 newLocation = WarpLocationToOtherSide(portal.WarpZone, ViewLocation.xyz());
++			// From the frame's eye, the reflected camera in a mirror's frame
++			vec3 eye = EyeLocation();
++			vec3 newLocation = WarpLocationToOtherSide(portal.WarpZone, eye);
+ 			Coords rotation = WarpRotationToOtherSide(portal.WarpZone, ViewRotation);
+ 			mat4 worldToView = Coords::ViewToRenderDev().ToMatrix() * rotation.Inverse().ToMatrix() * mat4::translate(-newLocation);
+ 
+ 			// Find clipping plane for portal and warp it
+ 			auto node = portal.Nodes.front().Node;
+ 			vec4 plane = { node->PlaneX, node->PlaneY, node->PlaneZ, -node->PlaneW };
+-			bool isFrontfacing = dot(ViewLocation, plane) < 0.0f;
++			bool isFrontfacing = dot(vec4(eye, 1.0f), plane) < 0.0f;
+ 			vec3 p = WarpLocationToOtherSide(portal.WarpZone, plane.xyz() * -plane.w);
+ 			vec3 n = WarpNormalToOtherSide(portal.WarpZone, vec3(node->PlaneX, node->PlaneY, node->PlaneZ));
+ 			vec4 portalPlane(n, -dot(p,n));
+@@ -425,15 +507,35 @@ void VisibleFrame::DrawPortals()
+ 		}
+ 		else // Mirror
+ 		{
+-			UModel* model = engine->Level->Model;
+-			const BspSurface& surface = model->Surfaces[portal.Nodes.front().Node->Surf];
+-			vec3 v = model->Points[surface.pBase];
+-			vec3 n = model->Vectors[surface.vNormal];
++			vec3 v, n;
++			vec4 mirrorPlane(0.0f, 0.0f, 0.0f, 1.0f);
++			if (portal.Mover)
++			{
++				// Keep only what is in front of the mirror: the room behind a mover mirror isn't reflected
++				v = portal.MirrorBase;
++				n = portal.MirrorNormal;
++				mirrorPlane = vec4(n, -dot(v, n));
++			}
++			else
++			{
++				UModel* model = engine->Level->Model;
++				const BspSurface& surface = model->Surfaces[portal.Nodes.front().Node->Surf];
++				v = model->Points[surface.pBase];
++				n = model->Vectors[surface.vNormal];
++				// A free-standing mirror has solid behind it too (Lev4_Sneak2's Mirror of Erised: its wooden back
++				// panel covered the whole reflection, James and Lily in it included)
++				mirrorPlane = vec4(n, -dot(v, n));
++			}
+ 			mat4 mirrorRotation = mat4::mirror(n);
+ 			mat4 mirrorToView = Frame.WorldToView * mat4::translate(v) * mirrorRotation * mat4::translate(-v);
+ 
++			// The reflection is seen from the camera mirrored behind the mirror plane: the BSP is walked front to back
++			// from there (from the real camera, the walls between it and the mirror culled the reflected room)
++			vec3 mirrorViewLocation = ViewLocation.xyz();
++			mirrorViewLocation -= n * (2.0f * dot(mirrorViewLocation - v, n));
++
+ 			VisibleFrame mirrorframe;
+-			mirrorframe.Process(ViewLocation.xyz(), mirrorToView, ViewRotation * Coords::FromMatrix(mirrorRotation).Inverse(), !MirrorFlag, PortalDepth + 1, portal.Spans);
++			mirrorframe.Process(mirrorViewLocation, mirrorToView, ViewRotation * Coords::FromMatrix(mirrorRotation).Inverse(), !MirrorFlag, PortalDepth + 1, portal.Spans, mirrorPlane);
+ 			Device->SetSceneNode(&mirrorframe.Frame);
+ 			mirrorframe.Draw();
+ 			Device->ClearZ();
+@@ -444,6 +546,8 @@ void VisibleFrame::DrawPortals()
+ 	Device->SetSceneNode(&Frame);
+ 	for (VisiblePortal& portal : Portals)
+ 	{
++		if (portal.Mover)
++			VisibleBrush::DrawMirrorSeal(this, portal.Mover, portal.MoverPoly);
+ 		for (const auto& info : portal.Nodes)
+ 		{
+ 			VisibleNode visnode(info);
+
+diff --git a/SurrealEngine/Render/VisibleFrame.h b/SurrealEngine/Render/VisibleFrame.h
+index 435b42ab..c992a02c 100644
+--- a/SurrealEngine/Render/VisibleFrame.h
++++ b/SurrealEngine/Render/VisibleFrame.h
+@@ -16,6 +16,10 @@ public:
+ 	void Draw();
+ 	void DrawCoronas();
+ 
++	// The eye the frame is drawn from (from its view transform). In the reflection of a level mirror ViewLocation stays
++	// the real camera, which the BSP walk needs; what faces the viewer there is what faces the reflected camera.
++	vec3 EyeLocation() const;
++
+ 	RenderDevice* Device = nullptr;
+ 
+ 	SceneNode Frame;
+@@ -27,6 +31,7 @@ public:
+ 	int FrameCounter = 0;
+ 	bool MirrorFlag = false;
+ 	int PortalDepth = 0;
++	vec4 PortalPlane = vec4(0.0f, 0.0f, 0.0f, 1.0f); // what a portal's frame keeps: dot(PortalPlane, p) >= 0
+ 
+ 	Array<VisibleNode> OpaqueNodes;
+ 	Array<VisibleActor> Actors;
+
+diff --git a/SurrealEngine/Render/VisibleMesh.cpp b/SurrealEngine/Render/VisibleMesh.cpp
+index 331caac5..81574634 100644
+--- a/SurrealEngine/Render/VisibleMesh.cpp
++++ b/SurrealEngine/Render/VisibleMesh.cpp
+@@ -12,6 +12,7 @@
+ #include "Packages/Engine/Actors/NavigationPoint/UNavigationPoint.h"
+ #include "Packages/Engine/Resources/Mesh/USkeletalMesh.h"
+ #include "Packages/Engine/Resources/Level/UModel.h"
++#include "KW.h"
+ 
+ bool VisibleMesh::DrawMesh(VisibleFrame* frame, UActor* actor, bool wireframe, bool translucentPass)
+ {
+@@ -38,7 +39,19 @@ bool VisibleMesh::DrawMesh(VisibleFrame* frame, UActor* actor, bool wireframe, b
+ 		ULodMesh* pawnLodMesh = UObject::TryCast<ULodMesh>(mesh);
+ 		UWeapon* weapon = pawn ? pawn->Weapon() : nullptr;
+ 		UMesh* weaponMesh = weapon ? weapon->ThirdPersonMesh() : nullptr;
+-		if (weaponMesh && pawnLodMesh && attachmentTris.size() >= 3)
++		mat4 hp1WeaponFrame;
++		if (engine->LaunchInfo.IsKnowWonder() && KW::PawnWeaponFrame(pawn, hp1WeaponFrame)) // weapon on a bone (WeaponBoneIndex/WeaponAdjust)
++		{
++			if (weaponMesh && !weapon->bHidden())
++			{
++				mat4 weaponMeshToWorld = hp1WeaponFrame * mat4::scale(weapon->ThirdPersonScale()) * weaponMesh->meshToObject;
++				mat3 weaponNormalToWorld = mat3::transpose(mat3(weaponMeshToWorld));
++				KW::BeginWeaponDraw(weapon, hp1WeaponFrame, weapon->ThirdPersonScale());
++				needsTranslucentPass = DrawMeshAtLocation(frame, weapon, actor, weaponMesh, weaponMeshToWorld, weaponNormalToWorld, weapon->ThirdPersonScale(), translucentPass) || needsTranslucentPass;
++				KW::EndWeaponDraw();
++			}
++		}
++		else if (weaponMesh && pawnLodMesh && attachmentTris.size() >= 3)
+ 		{
+ 			// Find attachment triangle location in the world:
+ 			const vec3& v0 = attachmentTris[0];
+@@ -142,11 +155,12 @@ bool VisibleMesh::DrawMesh(VisibleFrame* frame, UActor* actor, UActor* lightLoca
+ 	if (actor->bUnlit() || actor->Region().ZoneNumber == 0) polyflags |= PF_Unlit;
+ 
+ 	bool needTranslucentPass = false;
++	float opacity = engine->LaunchInfo.IsKnowWonder() ? KW::MeshOpacity(actor) : 1.0f;
+ 
+ 	UZoneInfo* zoneActor = engine->GetZoneActor(actor->Region().ZoneNumber);
+ 
+ 	VertexLight vertexLight;
+-	lightsys->InitVertexLight(vertexLight, lightLocationActor, zoneActor, vec4((ObjectToWorld * (mesh->BoundingSphere.xyz(), 1.0f)).xyz(), mesh->BoundingSphere.z * scale));
++	lightsys->InitVertexLight(vertexLight, lightLocationActor, zoneActor, vec4((ObjectToWorld * vec4(mesh->BoundingSphere.xyz(), 1.0f)).xyz(), mesh->BoundingSphere.w * scale));
+ 
+ 	GouraudVertex vertices[3];
+ 	for (const MeshTri& tri : mesh->Tris)
+@@ -155,6 +169,7 @@ bool VisibleMesh::DrawMesh(VisibleFrame* frame, UActor* actor, UActor* lightLoca
+ 			continue;
+ 
+ 		uint32_t renderflags = tri.PolyFlags | polyflags;
++		KW::ApplyOpacityFlags(opacity, renderflags);
+ 		UTexture* tex = (renderflags & PF_Environment) ? engine->render->Mesh.envmap : engine->render->Mesh.textures[tri.TextureIndex];
+ 		if (!tex)
+ 			continue;
+@@ -229,6 +244,7 @@ bool VisibleMesh::DrawMesh(VisibleFrame* frame, UActor* actor, UActor* lightLoca
+ 			vertices[i].Fog = vertexLight.GetVertexFog(vertices[i].Point);
+ 		}
+ 
++		KW::ApplyOpacityVertices(opacity, vertices, 3);
+ 		renderflags |= PF_RenderFog;
+ 
+ 		frame->Device->DrawGouraudPolygon(&frame->Frame, texinfo, vertices, 3, renderflags);
+@@ -453,9 +469,10 @@ bool VisibleMesh::DrawLodMeshFace(VisibleFrame* frame, UActor* actor, UActor* li
+ 	UZoneInfo* zoneActor = engine->GetZoneActor(actor->Region().ZoneNumber);
+ 
+ 	VertexLight vertexLight;
+-	lightsys->InitVertexLight(vertexLight, lightLocationActor, zoneActor, vec4((ObjectToWorld * (mesh->BoundingSphere.xyz(), 1.0f)).xyz(), mesh->BoundingSphere.z * scale));
++	lightsys->InitVertexLight(vertexLight, lightLocationActor, zoneActor, vec4((ObjectToWorld * vec4(mesh->BoundingSphere.xyz(), 1.0f)).xyz(), mesh->BoundingSphere.w * scale));
+ 
+ 	bool needTranslucentPass = false;
++	float opacity = engine->LaunchInfo.IsKnowWonder() ? KW::MeshOpacity(actor) : 1.0f;
+ 
+ 	GouraudVertex vertices[3];
+ 	for (const MeshFace& face : faces)
+@@ -469,6 +486,7 @@ bool VisibleMesh::DrawLodMeshFace(VisibleFrame* frame, UActor* actor, UActor* li
+ 			continue;
+ 
+ 		uint32_t renderflags = material.PolyFlags | polyFlags;
++		KW::ApplyOpacityFlags(opacity, renderflags);
+ 		UTexture* tex = (renderflags & PF_Environment) ? engine->render->Mesh.envmap : engine->render->Mesh.textures[material.TextureIndex];
+ 
+ 		// skip if no texture
+@@ -548,6 +566,7 @@ bool VisibleMesh::DrawLodMeshFace(VisibleFrame* frame, UActor* actor, UActor* li
+ 			vertices[i].Fog = vertexLight.GetVertexFog(vertices[i].Point);
+ 		}
+ 
++		KW::ApplyOpacityVertices(opacity, vertices, 3);
+ 		renderflags |= PF_RenderFog;
+ 
+ 		frame->Device->DrawGouraudPolygon(&frame->Frame, texinfo, vertices, 3, renderflags);
+@@ -558,6 +577,12 @@ bool VisibleMesh::DrawLodMeshFace(VisibleFrame* frame, UActor* actor, UActor* li
+ 
+ bool VisibleMesh::DrawSkeletalMesh(VisibleFrame* frame, UActor* actor, UActor* lightLocationActor, USkeletalMesh* mesh, const mat4& ObjectToWorld, const mat3& ObjectNormalToWorld, float scale, bool translucentPass)
+ {
++	if (engine->LaunchInfo.IsKnowWonder()) // HP1 skeletal pose + skinning (src/knowwonder/Anim)
++	{
++		SetupLodMeshTextures(actor, mesh);
++		return KW::DrawSkeletalMesh(frame, actor, lightLocationActor, mesh, translucentPass);
++	}
++
+ 	return DrawLodMesh(frame, actor, lightLocationActor, mesh, ObjectToWorld, ObjectNormalToWorld, scale, translucentPass);
+ }
+ 
+@@ -681,7 +706,7 @@ bool VisibleMesh::DrawMeshDX(VisibleFrame* frame, UActor* actor, UActor* lightLo
+ 	UZoneInfo* zoneActor = engine->GetZoneActor(actor->Region().ZoneNumber);
+ 
+ 	VertexLight vertexLight;
+-	lightsys->InitVertexLight(vertexLight, lightLocationActor, zoneActor, vec4((ObjectToWorld * (mesh->BoundingSphere.xyz(), 1.0f)).xyz(), mesh->BoundingSphere.z * scale));
++	lightsys->InitVertexLight(vertexLight, lightLocationActor, zoneActor, vec4((ObjectToWorld * vec4(mesh->BoundingSphere.xyz(), 1.0f)).xyz(), mesh->BoundingSphere.w * scale));
+ 
+ 	GouraudVertex vertices[3];
+ 	for (const MeshTri& tri : mesh->Tris)
+@@ -924,7 +949,7 @@ bool VisibleMesh::DrawLodMeshFaceDX(VisibleFrame* frame, UActor* actor, UActor*
+ 	UZoneInfo* zoneActor = engine->GetZoneActor(actor->Region().ZoneNumber);
+ 
+ 	VertexLight vertexLight;
+-	lightsys->InitVertexLight(vertexLight, lightLocationActor, zoneActor, vec4((ObjectToWorld * (mesh->BoundingSphere.xyz(), 1.0f)).xyz(), mesh->BoundingSphere.z * scale));
++	lightsys->InitVertexLight(vertexLight, lightLocationActor, zoneActor, vec4((ObjectToWorld * vec4(mesh->BoundingSphere.xyz(), 1.0f)).xyz(), mesh->BoundingSphere.w * scale));
+ 
+ 	bool needTranslucentPass = false;
+ 
+
+diff --git a/SurrealEngine/Render/VisibleNode.cpp b/SurrealEngine/Render/VisibleNode.cpp
+index 57a391a6..9409ccf4 100644
+--- a/SurrealEngine/Render/VisibleNode.cpp
++++ b/SurrealEngine/Render/VisibleNode.cpp
+@@ -3,6 +3,7 @@
+ #include "VisibleNode.h"
+ #include "VisibleDecal.h"
+ #include "RenderSubsystem.h"
++#include "HP2.h"
+ #include "Engine.h"
+ #include "Packages/Engine/Resources/Level/ULevel.h"
+ #include "Packages/Engine/Resources/Level/UModel.h"
+@@ -20,7 +21,9 @@ void VisibleNode::Draw(VisibleFrame* frame)
+ 
+ 	engine->render->UpdateTexture(surface.Material);
+ 
+-	auto zoneActor = engine->GetZoneActor(Front ? Node->Zone0 : Node->Zone1);
++	// Front: the camera is in front of the node's plane (VisibleFrame::ProcessNodeSurface), so the surface takes the zone on
++	// that side (Zone1) for its ambient light and texture panning
++	auto zoneActor = engine->GetZoneActor(Front ? Node->Zone1 : Node->Zone0);
+ 
+ 	// If no ZoneInfo is found, use the values from LevelInfo instead.
+ 	float ZoneUPanSpeed = zoneActor->TexUPanSpeed();
+@@ -71,13 +74,19 @@ void VisibleNode::Draw(VisibleFrame* frame)
+ 		}
+ 	}
+ 
++	uint32_t polyFlags = PolyFlags;
++	float opacity = 1.0f;
++	if (engine->LaunchInfo.IsHarryPotter2() && !HP2::LumosSurface(surface, points, numverts, polyFlags, opacity))
++		return;
++
+ 	TextureInfo lightmap;
+ 	if ((PolyFlags & PF_Unlit) == 0)
+ 		lightmap = engine->Level->Light.GetLevelLightmap(surface, zoneActor, model);
+ 	TextureInfo fogmap = engine->Level->Light.GetLevelFogmap(surface, engine->CameraActor->Region().Zone, model);
+ 
+ 	SurfaceInfo surfaceinfo;
+-	surfaceinfo.PolyFlags = PolyFlags;
++	surfaceinfo.PolyFlags = polyFlags;
++	surfaceinfo.Opacity = opacity;
+ 	surfaceinfo.Texture = &texture;
+ 	surfaceinfo.MacroTexture = surface.Material && surface.Material->MacroTexture() ? &macrotex : nullptr;
+ 	surfaceinfo.DetailTexture = surface.Material && surface.Material->DetailTexture() ? &detailtex : nullptr;
+
+diff --git a/SurrealEngine/Render/VisiblePortal.h b/SurrealEngine/Render/VisiblePortal.h
+index 70dc72e3..1ec0d278 100644
+--- a/SurrealEngine/Render/VisiblePortal.h
++++ b/SurrealEngine/Render/VisiblePortal.h
+@@ -4,6 +4,7 @@
+ #include "BspClipper.h"
+ 
+ class BspNode;
++class UMover;
+ class USkyZoneInfo;
+ class UWarpZoneInfo;
+ 
+@@ -14,4 +15,11 @@ public:
+ 	Array<PortalSpan> Spans;
+ 	USkyZoneInfo* SkyZone = nullptr;
+ 	UWarpZoneInfo* WarpZone = nullptr;
++
++	// A mirror on a mover polygon instead of a BSP surface (UE1 adds mover polygons to the BSP, so they mirror too):
++	// its world-space plane, and the polygon to seal the portal with
++	UMover* Mover = nullptr;
++	int MoverPoly = -1;
++	vec3 MirrorBase = vec3(0.0f);
++	vec3 MirrorNormal = vec3(0.0f);
+ };
+
+diff --git a/SurrealEngine/Render/VisibleSprite.cpp b/SurrealEngine/Render/VisibleSprite.cpp
+index 9a053a7f..ad240c46 100644
+--- a/SurrealEngine/Render/VisibleSprite.cpp
++++ b/SurrealEngine/Render/VisibleSprite.cpp
+@@ -74,21 +74,22 @@ void VisibleSprite::Draw(VisibleFrame* frame, UActor* actor)
+ 
+ 	vec3 color = clamp(actor->ScaleGlow(), 0.0f, 1.0f);
+ 
++	// The texture's first row is its top: V runs down the screen
+ 	GouraudVertex vertices[4];
+ 	vertices[0].Point = location - sideAxis - upAxis;
+-	vertices[0].UV = { 0.0f, 0.0f };
++	vertices[0].UV = { 0.0f, texheight };
+ 	vertices[0].Light = color;
+ 	vertices[0].Fog = { 0.0f };
+ 	vertices[1].Point = location + sideAxis - upAxis;
+-	vertices[1].UV = { texwidth, 0.0f };
++	vertices[1].UV = { texwidth, texheight };
+ 	vertices[1].Light = color;
+ 	vertices[1].Fog = { 0.0f };
+ 	vertices[2].Point = location + sideAxis + upAxis;
+-	vertices[2].UV = { texwidth, texheight };
++	vertices[2].UV = { texwidth, 0.0f };
+ 	vertices[2].Light = color;
+ 	vertices[2].Fog = { 0.0f };
+ 	vertices[3].Point = location - sideAxis + upAxis;
+-	vertices[3].UV = { 0.0f, texheight };
++	vertices[3].UV = { 0.0f, 0.0f };
+ 	vertices[3].Light = color;
+ 	vertices[3].Fog = { 0.0f };
+ 
+
+diff --git a/SurrealEngine/RenderDevice/D3D11/D3D11FileResource.cpp b/SurrealEngine/RenderDevice/D3D11/D3D11FileResource.cpp
+index a2940705..c8f614e1 100644
+--- a/SurrealEngine/RenderDevice/D3D11/D3D11FileResource.cpp
++++ b/SurrealEngine/RenderDevice/D3D11/D3D11FileResource.cpp
+@@ -108,7 +108,8 @@ std::string D3D11FileResource::readAllText(const std::string& filename)
+ 				float actorXBlending = (input.flags & 32) != 0 ? 1.5 : 1.0;
+ 				float oneXBlending = (input.flags & 64) != 0 ? 1.0 : 2.0;
+ 
+-				output.outColor = darkClamp(textureTex(input.texCoord)) * input.color;
++				float4 texel = darkClamp(textureTex(input.texCoord));
++				output.outColor = texel * input.color;
+ 				output.outColor.rgb *= actorXBlending;
+ 
+ 				if ((input.flags & 2) != 0) // Macro texture
+@@ -140,7 +141,7 @@ std::string D3D11FileResource::readAllText(const std::string& filename)
+ 				}
+ 
+ 				#if defined(ALPHATEST)
+-				if (output.outColor.a < 0.5) discard;
++				if (texel.a < 0.5) discard; // the texel's own mask: a mesh faded by vertex alpha keeps its masked parts
+ 				#endif
+ 
+ 				output.outColor = clamp(output.outColor, 0.0, 1.0);
+
+diff --git a/SurrealEngine/RenderDevice/D3D11/D3D11RenderDevice.cpp b/SurrealEngine/RenderDevice/D3D11/D3D11RenderDevice.cpp
+index 8e5c7d83..42fd3747 100644
+--- a/SurrealEngine/RenderDevice/D3D11/D3D11RenderDevice.cpp
++++ b/SurrealEngine/RenderDevice/D3D11/D3D11RenderDevice.cpp
+@@ -1856,7 +1856,8 @@ void D3D11RenderDevice::DrawComplexSurface(SceneNode* Frame, SurfaceInfo& Surfac
+ 	info.detailtex = Textures->GetTexture(Surface.DetailTexture, false);
+ 	info.fogmap = (Surface.FogMap && Surface.FogMap->NumMips > 0 && !Surface.FogMap->Mips[0].Data.empty()) ?
+ 		Textures->GetTexture(Surface.FogMap, false) : nulltex;
+-	info.editorcolor = nullptr;
++	vec4 opacityColor(Surface.Opacity);
++	info.editorcolor = Surface.Opacity < 1.0f ? &opacityColor : nullptr;
+ 
+ 	if (Surface.DetailTexture && Surface.FogMap) info.detailtex = nulltex;
+ 
+@@ -2023,7 +2024,7 @@ void D3D11RenderDevice::DrawGouraudPolygon(SceneNode* Frame, TextureInfo& Info,
+ 				vertex->Color.r = P->Light.x;
+ 				vertex->Color.g = P->Light.y;
+ 				vertex->Color.b = P->Light.z;
+-				vertex->Color.a = 1.0f;
++				vertex->Color.a = P->Alpha;
+ 				vertex++;
+ 			}
+ 		}
+
+diff --git a/SurrealEngine/RenderDevice/OpenGL/GLFileResource.cpp b/SurrealEngine/RenderDevice/OpenGL/GLFileResource.cpp
+index 593b4239..701428a9 100644
+--- a/SurrealEngine/RenderDevice/OpenGL/GLFileResource.cpp
++++ b/SurrealEngine/RenderDevice/OpenGL/GLFileResource.cpp
+@@ -85,7 +85,8 @@ std::string GLFileResource::readAllText(const std::string& filename)
+ 				float actorXBlending = (flags & 32) != 0 ? 1.5 : 1.0;
+ 				float oneXBlending = (flags & 64) != 0 ? 1.0 : 2.0;
+ 
+-				outColor = darkClamp(textureTex(texCoord)) * color;
++				vec4 texel = darkClamp(textureTex(texCoord));
++				outColor = texel * color;
+ 				outColor.rgb *= actorXBlending;
+ 
+ 				if ((flags & 2) != 0) // Macro texture
+@@ -117,7 +118,7 @@ std::string GLFileResource::readAllText(const std::string& filename)
+ 				}
+ 
+ 				#if defined(ALPHATEST)
+-				if (outColor.a < 0.5) discard;
++				if (texel.a < 0.5) discard; // the texel's own mask: a mesh faded by vertex alpha keeps its masked parts
+ 				#endif
+ 
+ 				outColor = clamp(outColor, 0.0, 1.0);
+
+diff --git a/SurrealEngine/RenderDevice/OpenGL/GLRenderDevice.cpp b/SurrealEngine/RenderDevice/OpenGL/GLRenderDevice.cpp
+index e5528115..49a3bd7d 100644
+--- a/SurrealEngine/RenderDevice/OpenGL/GLRenderDevice.cpp
++++ b/SurrealEngine/RenderDevice/OpenGL/GLRenderDevice.cpp
+@@ -1316,7 +1316,8 @@ void GLRenderDevice::DrawComplexSurface(SceneNode* Frame, SurfaceInfo& Surface,
+ 	info.detailtex = Textures->GetTexture(Surface.DetailTexture, false);
+ 	info.fogmap = (Surface.FogMap && Surface.FogMap->NumMips > 0 && !Surface.FogMap->Mips[0].Data.empty()) ?
+ 		Textures->GetTexture(Surface.FogMap, false) : nulltex;
+-	info.editorcolor = nullptr;
++	vec4 opacityColor(Surface.Opacity);
++	info.editorcolor = Surface.Opacity < 1.0f ? &opacityColor : nullptr;
+ 
+ 	if (Surface.DetailTexture && Surface.FogMap) info.detailtex = nulltex;
+ 
+@@ -1483,7 +1484,7 @@ void GLRenderDevice::DrawGouraudPolygon(SceneNode* Frame, TextureInfo& Info, con
+ 				vertex->Color.r = P->Light.x;
+ 				vertex->Color.g = P->Light.y;
+ 				vertex->Color.b = P->Light.z;
+-				vertex->Color.a = 1.0f;
++				vertex->Color.a = P->Alpha;
+ 				vertex++;
+ 			}
+ 		}
+
+diff --git a/SurrealEngine/RenderDevice/RenderDevice.cpp b/SurrealEngine/RenderDevice/RenderDevice.cpp
+index e73270f5..619c141c 100644
+--- a/SurrealEngine/RenderDevice/RenderDevice.cpp
++++ b/SurrealEngine/RenderDevice/RenderDevice.cpp
+@@ -11,6 +11,7 @@
+ #include "Packages/Engine/Resources/Level/UModel.h"
+ #include <surrealwidgets/core/colorf.h>
+ #include <surrealwidgets/core/widget.h>
++#include <surrealwidgets/switch_startup_log.h>
+ 
+ RenderDevice::RenderDevice()
+ {
+@@ -25,6 +26,13 @@ RenderDevice::RenderDevice()
+ 	LightMode = (int)settings.RenderDevice.Light;
+ 	GammaCorrectScreenshots = settings.RenderDevice.GammaCorrectScreenshots;
+ 	UseDebugLayer = settings.RenderDevice.UseDebugLayer;
++#if defined(FLIPENDO_SWITCH2_DIAG)
++	AntialiasMode = 0;
++	Bloom = false;
++	Hdr = false;
++	UseDebugLayer = false;
++	SwitchStartupLog("OK diag disables MSAA bloom HDR debug-layer");
++#endif
+ }
+ 
+ std::unique_ptr<RenderDevice> RenderDevice::Create(Widget* viewport, RenderAPI renderAPI)
+
+diff --git a/SurrealEngine/RenderDevice/RenderDevice.h b/SurrealEngine/RenderDevice/RenderDevice.h
+index 2e23b3c1..8480ad73 100644
+--- a/SurrealEngine/RenderDevice/RenderDevice.h
++++ b/SurrealEngine/RenderDevice/RenderDevice.h
+@@ -37,6 +37,7 @@ struct GouraudVertex
+ 	vec3 Light;
+ 	vec2 UV;
+ 	vec4 Fog;
++	float Alpha = 1.0f; // vertex alpha; blended as premultiplied alpha with PF_Highlighted
+ };
+ 
+ struct SurfaceFacet
+@@ -86,6 +87,7 @@ struct SurfaceInfo
+ 	TextureInfo* MacroTexture = nullptr;
+ 	TextureInfo* DetailTexture = nullptr;
+ 	TextureInfo* FogMap = nullptr;
++	float Opacity = 1.0f; // below 1: vertex colour and alpha for PF_Highlighted (HP2's Lumos surfaces)
+ };
+ 
+ class OutputDevice
+
+diff --git a/SurrealEngine/RenderDevice/Vulkan/CommandBufferManager.cpp b/SurrealEngine/RenderDevice/Vulkan/CommandBufferManager.cpp
+index 118f3de3..0f4fa590 100644
+--- a/SurrealEngine/RenderDevice/Vulkan/CommandBufferManager.cpp
++++ b/SurrealEngine/RenderDevice/Vulkan/CommandBufferManager.cpp
+@@ -3,6 +3,7 @@
+ #include "CommandBufferManager.h"
+ #include "VulkanRenderDevice.h"
+ #include <surrealgpu/vulkanswapchain.h>
++#include <surrealwidgets/switch_startup_log.h>
+ 
+ CommandBufferManager::CommandBufferManager(VulkanRenderDevice* renderer) : renderer(renderer)
+ {
+@@ -44,9 +45,12 @@ void CommandBufferManager::WaitForTransfer()
+ 			.AddCommandBuffer(TransferCommands.get())
+ 			.Execute(renderer->Device.get(), renderer->Device.get()->GraphicsQueue, RenderFinishedFence.get());
+ 
+-		VkResult result = vkWaitForFences(renderer->Device.get()->device, 1, &RenderFinishedFence->fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
++		VkResult result = vkWaitForFences(renderer->Device.get()->device, 1, &RenderFinishedFence->fence, VK_TRUE, 2'000'000'000ull);
+ 		if (result != VK_SUCCESS)
++		{
++			SwitchStartupFailVk("fence", (int)result);
+ 			throw std::runtime_error("vkWaitForFences failed");
++		}
+ 		result = vkResetFences(renderer->Device.get()->device, 1, &RenderFinishedFence->fence);
+ 		if (result != VK_SUCCESS)
+ 			throw std::runtime_error("vkResetFences failed");
+@@ -66,8 +70,10 @@ void CommandBufferManager::SubmitCommands(bool present, int presentWidth, int pr
+ 			UsingVsync = renderer->UseVSync;
+ 			UsingHdr = renderer->Hdr;
+ 			renderer->Framebuffers->DestroySwapChainFramebuffers();
++			SwitchStartupBegin("swapchain");
+ 			SwapChain->Create(presentWidth, presentHeight, renderer->UseVSync ? 2 : 3, renderer->UseVSync, renderer->Hdr);
+ 			renderer->Framebuffers->CreateSwapChainFramebuffers();
++			SwitchStartupOk("swapchain");
+ 
+ 			RenderFinishedSemaphores.clear();
+ 			for (int i = 0; i < SwapChain->ImageCount(); i++)
+@@ -78,10 +84,42 @@ void CommandBufferManager::SubmitCommands(bool present, int presentWidth, int pr
+ 			}
+ 		}
+ 
++		static bool firstAcquire = true;
++		bool tracePresent = firstAcquire || SwitchStartupPresentTrace();
++		if (firstAcquire)
++			SwitchStartupBegin("first acquire");
++		else if (tracePresent)
++			SwitchStartupBegin("acquire");
+ 		PresentImageIndex = SwapChain->AcquireImage(ImageAvailableSemaphore.get());
++		if (SwitchStartupSaveDrawTrace())
++			SwitchStartupLog("save draw acquire image=%d", PresentImageIndex);
++		if (firstAcquire)
++		{
++			if (PresentImageIndex < 0)
++				SwitchStartupFail("first acquire", "no image");
++			else
++				SwitchStartupOk("first acquire");
++			firstAcquire = false;
++		}
++		else if (tracePresent)
++		{
++			if (PresentImageIndex < 0)
++				SwitchStartupFail("acquire", "no image");
++			else
++				SwitchStartupOk("acquire");
++		}
+ 		if (PresentImageIndex != -1)
+ 		{
+-			renderer->DrawPresentTexture(presentWidth, presentHeight);
++			static bool firstRecord = true;
++			bool traceRecord = firstRecord || SwitchStartupPresentTrace();
++			if (traceRecord)
++				SwitchStartupBegin("record");
++			else
++				SwitchStartupSetStage("record");
++			renderer->DrawPresentTexture(presentWidth, presentHeight, traceRecord);
++			if (traceRecord)
++				SwitchStartupOk("record");
++			firstRecord = false;
+ 		}
+ 	}
+ 
+@@ -112,19 +150,62 @@ void CommandBufferManager::SubmitCommands(bool present, int presentWidth, int pr
+ 		submit.AddWait(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, ImageAvailableSemaphore.get());
+ 		submit.AddSignal(RenderFinishedSemaphores[PresentImageIndex].get());
+ 	}
++	static bool firstSubmit = true;
++	bool traceSubmit = firstSubmit || SwitchStartupPresentTrace();
++	if (firstSubmit)
++		SwitchStartupBegin("submit");
++	else if (traceSubmit)
++		SwitchStartupBegin("submit");
++	else
++		SwitchStartupSetStage("submit");
+ 	submit.Execute(renderer->Device.get(), renderer->Device.get()->GraphicsQueue, RenderFinishedFence.get());
++	if (traceSubmit)
++	{
++		SwitchStartupOk("submit");
++		firstSubmit = false;
++	}
+ 
+ 	if (present && PresentImageIndex != -1)
+ 	{
++		static bool firstPresent = true;
++		bool tracePresent = firstPresent || SwitchStartupPresentTrace();
++		if (firstPresent)
++			SwitchStartupBegin("first present");
++		else if (tracePresent)
++			SwitchStartupBegin("present");
++		else
++			SwitchStartupSetStage("present");
+ 		SwapChain->QueuePresent(PresentImageIndex, RenderFinishedSemaphores[PresentImageIndex].get());
++		if (SwitchStartupSaveDrawTrace())
++			SwitchStartupLog("save draw present queued");
++		if (firstPresent)
++		{
++			SwitchStartupOk("first present");
++			firstPresent = false;
++		}
++		else if (tracePresent)
++			SwitchStartupOk("present");
+ 	}
+ 
+-	VkResult result = vkWaitForFences(renderer->Device.get()->device, 1, &RenderFinishedFence->fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
++	if (SwitchStartupPresentTrace())
++		SwitchStartupBegin("fence");
++	else
++		SwitchStartupSetStage("fence");
++	if (SwitchStartupSaveDrawTrace())
++		SwitchStartupLog("save draw fence wait");
++	VkResult result = vkWaitForFences(renderer->Device.get()->device, 1, &RenderFinishedFence->fence, VK_TRUE, 2'000'000'000ull);
+ 	if (result != VK_SUCCESS)
++	{
++		SwitchStartupFailVk("fence", (int)result);
+ 		throw std::runtime_error("vkWaitForFences failed");
++	}
+ 	result = vkResetFences(renderer->Device.get()->device, 1, &RenderFinishedFence->fence);
+ 	if (result != VK_SUCCESS)
+ 		throw std::runtime_error("vkResetFences failed");
++	if (SwitchStartupPresentTrace())
++		SwitchStartupOk("fence");
++	if (SwitchStartupSaveDrawTrace())
++		SwitchStartupLog("save draw fence done result=%d", (int)result);
+ 
+ 	DrawCommands.reset();
+ 	TransferCommands.reset();
+
+diff --git a/SurrealEngine/RenderDevice/Vulkan/FileResource.cpp b/SurrealEngine/RenderDevice/Vulkan/FileResource.cpp
+index 681fb558..1caf4fa1 100644
+--- a/SurrealEngine/RenderDevice/Vulkan/FileResource.cpp
++++ b/SurrealEngine/RenderDevice/Vulkan/FileResource.cpp
+@@ -85,7 +85,8 @@ std::string FileResource::readAllText(const std::string& filename)
+ 				float actorXBlending = (flags & 32) != 0 ? 1.5 : 1.0;
+ 				float oneXBlending = (flags & 64) != 0 ? 1.0 : 2.0;
+ 
+-				outColor = darkClamp(textureTex(texCoord)) * color;
++				vec4 texel = darkClamp(textureTex(texCoord));
++				outColor = texel * color;
+ 				outColor.rgb *= actorXBlending;
+ 
+ 				if ((flags & 2) != 0) // Macro texture
+@@ -117,7 +118,7 @@ std::string FileResource::readAllText(const std::string& filename)
+ 				}
+ 
+ 				#if defined(ALPHATEST)
+-				if (outColor.a < 0.5) discard;
++				if (texel.a < 0.5) discard; // the texel's own mask: a mesh faded by vertex alpha keeps its masked parts
+ 				#endif
+ 
+ 				outColor = clamp(outColor, 0.0, 1.0);
+
+diff --git a/SurrealEngine/RenderDevice/Vulkan/UploadManager.cpp b/SurrealEngine/RenderDevice/Vulkan/UploadManager.cpp
+index 4d7dcaff..4450fac8 100644
+--- a/SurrealEngine/RenderDevice/Vulkan/UploadManager.cpp
++++ b/SurrealEngine/RenderDevice/Vulkan/UploadManager.cpp
+@@ -3,6 +3,9 @@
+ #include "UploadManager.h"
+ #include "VulkanRenderDevice.h"
+ #include "CachedTexture.h"
++#include "Engine.h"
++#include "HP1.h"
++#include "Packages/Engine/Resources/Textures/UTexture.h"
+ #include <surrealgpu/vulkanbuilders.h>
+ 
+ UploadManager::UploadManager(VulkanRenderDevice* renderer) : renderer(renderer)
+@@ -23,8 +26,23 @@ bool UploadManager::SupportsTextureFormat(TextureFormat Format) const
+ 	return TextureUploader::GetUploader(Format);
+ }
+ 
+-void UploadManager::UploadTexture(CachedTexture* tex, const TextureInfo& Info, bool masked)
++void UploadManager::UploadTexture(CachedTexture* tex, const TextureInfo& texinfo, bool masked)
+ {
++	// Texture overrides (src/hp1/mods/TextureOverrides.cpp, HP1 and HP2): upload a replacement image instead of the
++	// package's. The scene keeps using texinfo (USize/VSize) for UVs, so a larger image maps the same way.
++	TextureInfo overrideInfo;
++	Array<UnrealMipmap> overrideMips;
++	if (engine->LaunchInfo.IsKnowWonder() && HP1::LoadTextureOverride(texinfo.Texture, overrideInfo.Format, overrideMips))
++	{
++		overrideInfo.Texture = texinfo.Texture;
++		overrideInfo.CacheID = texinfo.CacheID;
++		overrideInfo.Mips = overrideMips.data();
++		overrideInfo.NumMips = (int)overrideMips.size();
++		overrideInfo.USize = overrideMips[0].Width;
++		overrideInfo.VSize = overrideMips[0].Height;
++	}
++	const TextureInfo& Info = overrideMips.empty() ? texinfo : overrideInfo;
++
+ 	int width = Info.USize;
+ 	int height = Info.VSize;
+ 	int mipcount = Info.NumMips;
+
+diff --git a/SurrealEngine/RenderDevice/Vulkan/VulkanRenderDevice.cpp b/SurrealEngine/RenderDevice/Vulkan/VulkanRenderDevice.cpp
+index 0c7b3bb7..c39be1ef 100644
+--- a/SurrealEngine/RenderDevice/Vulkan/VulkanRenderDevice.cpp
++++ b/SurrealEngine/RenderDevice/Vulkan/VulkanRenderDevice.cpp
+@@ -10,6 +10,7 @@
+ #include <surrealwidgets/core/widget.h>
+ #include <cmath>
+ #include <stdexcept>
++#include <surrealwidgets/switch_startup_log.h>
+ 
+ VulkanRenderDevice::VulkanRenderDevice(Widget* InViewport)
+ {
+@@ -17,24 +18,37 @@ VulkanRenderDevice::VulkanRenderDevice(Widget* InViewport)
+ 
+ 	try
+ 	{
++		SwitchStartupBegin("instance");
+ 		std::shared_ptr<VulkanInstance> instance = VulkanInstanceBuilder()
+ 			.RequireExtensions(Viewport->GetVulkanInstanceExtensions())
+ 			.OptionalSwapchainColorspace()
+ 			.DebugLayer(UseDebugLayer)
+ 			.Create();
++		SwitchStartupOk("instance");
+ 
++		SwitchStartupBegin("surface");
+ 		auto surface = std::make_shared<VulkanSurface>(instance, Viewport->CreateVulkanSurface(instance->Instance));
+ 		if (!surface)
++		{
++			SwitchStartupFail("surface", "No vulkan surface found");
+ 			throw std::runtime_error("No vulkan surface found");
++		}
++		SwitchStartupOk("surface");
+ 
++		SwitchStartupBegin("phys device");
+ 		auto deviceBuilder = VulkanDeviceBuilder();
+ 		deviceBuilder.OptionalDescriptorIndexing();
++#if !defined(FLIPENDO_SWITCH2_DIAG)
+ 		deviceBuilder.OptionalRayQuery();
++#endif
+ 		deviceBuilder.Surface(surface);
+ 		deviceBuilder.RequireExtension(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
+ 		deviceBuilder.RequireExtension(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
+ 		deviceBuilder.SelectDevice(VkDeviceIndex);
++		SwitchStartupOk("phys device");
++		SwitchStartupBegin("logical device");
+ 		Device = deviceBuilder.Create(surface->Instance);
++		SwitchStartupOk("logical device");
+ 
+ 		bool supportsBindless =
+ 			Device->EnabledFeatures.DescriptorIndexing.descriptorBindingPartiallyBound &&
+@@ -42,16 +56,27 @@ VulkanRenderDevice::VulkanRenderDevice(Widget* InViewport)
+ 			Device->EnabledFeatures.DescriptorIndexing.shaderSampledImageArrayNonUniformIndexing;
+ 
+ 		if (!supportsBindless)
++		{
++			SwitchStartupFail("bindless", "VulkanDrv requires bindless textures");
+ 			throw std::runtime_error("VulkanDrv requires a GPU that supports bindless textures!");
++		}
+ 
++		SwitchStartupBegin("swapchain");
+ 		Commands.reset(new CommandBufferManager(this));
++		SwitchStartupOk("swapchain");
+ 		Samplers.reset(new SamplerManager(this));
+ 		Textures.reset(new TextureManager(this));
+ 		Buffers.reset(new BufferManager(this));
++		SwitchStartupBegin("shaders");
+ 		Shaders.reset(new ShaderManager(this));
++		SwitchStartupOk("shaders");
+ 		Uploads.reset(new UploadManager(this));
++		SwitchStartupBegin("descriptors");
+ 		DescriptorSets.reset(new DescriptorSetManager(this));
++		SwitchStartupOk("descriptors");
++		SwitchStartupBegin("pipelines");
+ 		RenderPasses.reset(new RenderPassManager(this));
++		SwitchStartupOk("pipelines");
+ 		Framebuffers.reset(new FramebufferManager(this));
+ 
+ 		const auto& props = Device->PhysicalDevice.Properties.Properties;
+@@ -76,6 +101,7 @@ VulkanRenderDevice::VulkanRenderDevice(Widget* InViewport)
+ 	}
+ 	catch (const std::exception& e)
+ 	{
++		SwitchStartupFail("vulkan renderer", e.what());
+ 		Exception::Throw(std::string("Could not create vulkan renderer: ") + e.what());
+ 	}
+ }
+@@ -183,10 +209,12 @@ void VulkanRenderDevice::Lock(vec4 InFlashScale, vec4 InFlashFog, vec4 ScreenCle
+ 	{
+ 		Framebuffers->DestroySceneFramebuffer();
+ 		Textures->Scene.reset();
++		SwitchStartupBegin("render targets");
+ 		Textures->Scene.reset(new SceneTextures(this, Viewport->GetNativePixelWidth(), Viewport->GetNativePixelHeight(), GetSettingsMultisample()));
+ 		RenderPasses->CreateRenderPass();
+ 		RenderPasses->CreatePipelines();
+ 		Framebuffers->CreateSceneFramebuffer();
++		SwitchStartupOk("render targets");
+ 		DescriptorSets->UpdateFrameDescriptors();
+ 	}
+ 
+@@ -267,6 +295,8 @@ void VulkanRenderDevice::Unlock(bool Blit)
+ 	{
+ 		RunBloomPass();
+ 	}
++	if (SwitchStartupSaveDrawTrace())
++		SwitchStartupLog("save draw blit done");
+ 
+ 	int windowWidth = Viewport->GetNativePixelWidth();
+ 	int windowHeight = Viewport->GetNativePixelHeight();
+@@ -414,7 +444,7 @@ void VulkanRenderDevice::DrawComplexSurface(SceneNode* Frame, SurfaceInfo& Surfa
+ 	SetPipeline(RenderPasses->GetPipeline(PolyFlags));
+ 
+ 	ivec4 textureBinds = GetTextureIndexes(PolyFlags, tex, lightmap, macrotex, detailtex);
+-	vec4 color(1.0f);
++	vec4 color(Surface.Opacity);
+ 
+ 	auto pts = Facet.Vertices;
+ 	uint32_t vcount = Facet.VertexCount;
+@@ -534,7 +564,7 @@ void VulkanRenderDevice::DrawGouraudPolygon(SceneNode* Frame, TextureInfo& Info,
+ 				vertex->Color.r = P->Light.x;
+ 				vertex->Color.g = P->Light.y;
+ 				vertex->Color.b = P->Light.z;
+-				vertex->Color.a = 1.0f;
++				vertex->Color.a = P->Alpha;
+ 				vertex->TextureBinds = textureBinds;
+ 				vertex++;
+ 			}
+@@ -1378,7 +1408,7 @@ PresentPushConstants VulkanRenderDevice::GetPresentPushConstants()
+ 	return pushconstants;
+ }
+ 
+-void VulkanRenderDevice::DrawPresentTexture(int width, int height)
++void VulkanRenderDevice::DrawPresentTexture(int width, int height, bool traceStages)
+ {
+ 	int vpWidth = Viewport->GetNativePixelWidth();
+ 	int vpHeight = Viewport->GetNativePixelHeight();
+@@ -1413,12 +1443,22 @@ void VulkanRenderDevice::DrawPresentTexture(int width, int height)
+ 	scissor.extent.width = letterboxWidth;
+ 	scissor.extent.height = letterboxHeight;
+ 
++	if (traceStages)
++		SwitchStartupBegin("present commands");
+ 	auto cmdbuffer = Commands->GetDrawCommands();
++	if (traceStages)
++		SwitchStartupOk("present commands");
+ 
++	if (traceStages)
++		SwitchStartupBegin("present barrier");
+ 	PipelineBarrier()
+ 		.AddImage(Commands->SwapChain->GetImage(Commands->PresentImageIndex), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
+ 		.Execute(cmdbuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
++	if (traceStages)
++		SwitchStartupOk("present barrier");
+ 
++	if (traceStages)
++		SwitchStartupBegin("present pass");
+ 	RenderPassBegin()
+ 		.RenderPass(RenderPasses->Present.RenderPass.get())
+ 		.Framebuffer(Framebuffers->GetSwapChainFramebuffer())
+@@ -1432,8 +1472,14 @@ void VulkanRenderDevice::DrawPresentTexture(int width, int height)
+ 	cmdbuffer->pushConstants(RenderPasses->Present.PipelineLayout.get(), VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PresentPushConstants), &pushconstants);
+ 	cmdbuffer->draw(6, 1, 0, 0);
+ 	cmdbuffer->endRenderPass();
++	if (traceStages)
++		SwitchStartupOk("present pass");
+ 
++	if (traceStages)
++		SwitchStartupBegin("present layout");
+ 	PipelineBarrier()
+ 		.AddImage(Commands->SwapChain->GetImage(Commands->PresentImageIndex), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0)
+ 		.Execute(cmdbuffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
++	if (traceStages)
++		SwitchStartupOk("present layout");
+ }
+
+diff --git a/SurrealEngine/RenderDevice/Vulkan/VulkanRenderDevice.h b/SurrealEngine/RenderDevice/Vulkan/VulkanRenderDevice.h
+index d84b42bd..5d74f9b7 100644
+--- a/SurrealEngine/RenderDevice/Vulkan/VulkanRenderDevice.h
++++ b/SurrealEngine/RenderDevice/Vulkan/VulkanRenderDevice.h
+@@ -66,7 +66,7 @@ public:
+ 	static float ComputeBlurGaussian(float n, float theta);
+ 	static void ComputeBlurSamples(int sampleCount, float blurAmount, float* sampleWeights);
+ 
+-	void DrawPresentTexture(int width, int height);
++	void DrawPresentTexture(int width, int height, bool traceStages = false);
+ 	PresentPushConstants GetPresentPushConstants();
+ 
+ 	struct
+@@ -81,6 +81,9 @@ public:
+ 
+ 	int GetSettingsMultisample()
+ 	{
++#if defined(FLIPENDO_SWITCH2_DIAG)
++		return 0;
++#endif
+ 		switch (AntialiasMode)
+ 		{
+ 		default:

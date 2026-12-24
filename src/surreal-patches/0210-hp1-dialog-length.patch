@@ -1,0 +1,105 @@
+flipendo: keep the whole HP1 dialogue clip, including the last MPEG frame
+
+--- a/SurrealEngine/Audio/AudioSource.cpp
++++ b/SurrealEngine/Audio/AudioSource.cpp
+@@ -31,11 +31,59 @@
+ 
+ #include "libopenmpt/libopenmpt.hpp"
+ 
++// HP1 stores each MPEG clip with zero padding after the last frame. minimp3's frame
++// scan wants ten following sync headers, so that padding makes decoder.samples stop
++// short, and decode_frame drops the final frame because the next bytes are not a header.
++static size_t MpegFrameBytes(const uint8_t* h)
++{
++	static const uint8_t halfrate[2][3][15] = {
++		{ { 0,4,8,12,16,20,24,28,32,40,48,56,64,72,80 }, { 0,4,8,12,16,20,24,28,32,40,48,56,64,72,80 }, { 0,16,24,28,32,40,48,56,64,72,80,88,96,112,128 } },
++		{ { 0,16,20,24,28,32,40,48,56,64,80,96,112,128,160 }, { 0,16,24,28,32,40,48,56,64,80,96,112,128,160,192 }, { 0,16,32,48,64,80,96,112,128,144,160,176,192,208,224 } },
++	};
++	static const unsigned rates[3] = { 44100, 48000, 32000 };
++	int layer = (h[1] >> 1) & 3;
++	int bitrateIndex = h[2] >> 4;
++	int rateIndex = (h[2] >> 2) & 3;
++	if (layer == 0 || bitrateIndex == 0 || bitrateIndex == 15 || rateIndex == 3)
++		return 0;
++	int mpeg1 = (h[1] & 0x8) ? 1 : 0;
++	unsigned hz = rates[rateIndex] >> (mpeg1 ? 0 : 1) >> ((h[1] & 0x10) ? 0 : 1);
++	unsigned kbps = 2u * halfrate[mpeg1][layer - 1][bitrateIndex];
++	if (!hz || !kbps)
++		return 0;
++	int samples = (layer == 3) ? 384 : (1152 >> (((h[1] & 14) == 2) ? 1 : 0));
++	int frame = samples * (int)kbps * 125 / (int)hz;
++	if (layer == 3)
++		frame &= ~3;
++	if (h[2] & 0x2)
++		frame += (layer == 3) ? 4 : 1;
++	return frame > 4 ? (size_t)frame : 0;
++}
++
++static size_t MpegAudioBytes(const uint8_t* data, size_t size)
++{
++	size_t offset = 0;
++	size_t end = 0;
++	while (offset + 4 <= size && data[offset] == 0xff && (data[offset + 1] & 0xe0) == 0xe0)
++	{
++		size_t frame = MpegFrameBytes(data + offset);
++		if (frame == 0 || offset + frame > size)
++			break;
++		offset += frame;
++		end = offset;
++	}
++	return end ? end : size;
++}
++
+ class Mp3AudioSource : public AudioSource
+ {
+ public:
+ 	Mp3AudioSource(Array<uint8_t> filedata) : input(std::move(filedata))
+ 	{
++		size_t audioBytes = MpegAudioBytes(input.data(), input.size());
++		if (audioBytes < input.size())
++			input.resize(audioBytes);
++
+ 		int error = mp3dec_ex_open_buf(&decoder, input.data(), input.size(), MP3D_SEEK_TO_SAMPLE);
+ 		if (error)
+ 			Exception::Throw("mp3dec_ex_open_buf failed");
+@@ -60,7 +108,9 @@
+ 
+ 	int GetSamples() override
+ 	{
+-		return decoder.samples / decoder.info.channels;
++		if (decoder.info.channels <= 0)
++			return 0;
++		return (int)(decoder.samples / decoder.info.channels);
+ 	}
+ 
+ 	void SeekToSample(uint64_t position) override
+--- a/SurrealEngine/Packages/Engine/Resources/USound.cpp
++++ b/SurrealEngine/Packages/Engine/Resources/USound.cpp
+@@ -106,14 +106,22 @@
+ 		Exception::Throw("Unsupported sound format: " + Format.ToString());
+ 	}
+ 
+-	#define ALIGN(x, a) ((x & ~(a-1)) + a)
+-	samples.resize(ALIGN(source->GetSamples(), 4));
+-	// Keep exactly the samples read: ALIGN always adds 1-4 zeros, which a looping sound played as a gap at every wrap
+-	samples.resize(source->ReadSamples(samples.data(), samples.size()));
++	// minimp3's scanned length can stop before the clip ends. Keep reading until the decoder stops.
++	const size_t chunk = 4096;
++	for (;;)
++	{
++		size_t filled = samples.size();
++		samples.resize(filled + chunk);
++		size_t got = source->ReadSamples(samples.data() + filled, chunk);
++		samples.resize(filled + got);
++		if (got < chunk)
++			break;
++	}
+ 
+ 	frequency = source->GetFrequency();
+-	duration = samples.size() / (float)frequency;
+ 	channels = source->GetChannels();
++	int channelCount = channels > 0 ? channels : 1;
++	duration = (samples.size() / (float)channelCount) / (float)frequency;
+ 
+ 	loopInfo.Looped = source->bIsLooped;
+ 	loopInfo.LoopStart = source->loopStart;

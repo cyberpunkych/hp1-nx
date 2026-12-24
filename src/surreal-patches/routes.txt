@@ -1,0 +1,92 @@
+# Which patch each changed src/engine/ file belongs to.
+#
+#   [patch-name.patch] description (becomes the patch's first line)
+#   glob                (path relative to src/engine/, * matches within a folder, ** across folders)
+#
+# The first matching glob wins. A changed file that matches nothing stops the refresh: add it here first.
+# Patches apply in file name order. Ranges:
+#   0001-0009  build and launcher plumbing, any game
+#   0010-0099  fixes to SurrealEngine bugs that aren't specific to one game
+#   0100-0199  KnowWonder engine (calls into src/knowwonder/, gated by IsKnowWonder(); HP1-only bits by IsHarryPotter1())
+#   0200-0299  free for game-specific additions (HP2)
+# Patches split by file, so a file has exactly one owner.
+# Switch 2 platform globs are listed first so they win over broader SurrealWidgets matches.
+
+[0004-switch2-platform.patch] flipendo: Nintendo Switch 2 CMake and widgets: skip X11, XInput, fontconfig, gio and ALSA; load UI fonts from files; Vulkan VI/NWindow backend
+SurrealWidgets/CMakeLists.txt
+SurrealWidgets/src/core/resourcedata_switch.cpp
+SurrealWidgets/include/surrealwidgets/window/window.h
+SurrealWidgets/include/surrealwidgets/switch_startup_log.h
+SurrealWidgets/src/window/window.cpp
+SurrealWidgets/src/window/switch/**
+SurrealGPU/include/surrealgpu/vulkan.h
+SurrealEngine/UI/WidgetResourceData.cpp
+
+[0005-switch2-volk.patch] flipendo: Switch 2 volk binds statically linked OunceVK vkGetInstanceProcAddr instead of dlopen libvulkan.so.1
+SurrealGPU/src/volk/volk.c
+SurrealGPU/include/surrealgpu/volk/volk.h
+SurrealGPU/include/surrealgpu/volk/volk_switch_static.h
+
+[0001-game-detection.patch] flipendo: recognise HP1/HP2 by HP.exe or Game.exe even when the checksum is unknown, including long HP1 exe names, say why a folder isn't a game, accept the System folder or the exe itself as the game folder
+SurrealEngine/UE1GameDatabase.*
+SurrealEngine/GameFolder.*
+
+[0002-launcher-flags.patch] flipendo: --autolaunch, --logfile and --level command line flags; Play with no recognised game says why instead of starting without one
+SurrealEngine/GameApp.cpp
+SurrealEngine/LauncherSettings.*
+
+[0003-cursor-focus.patch] flipendo: only recenter the mouse cursor, and only act on raw mouse/keyboard input, while the game window is the active (foreground) window; window icons the right way up; macOS: a window started in fullscreen goes fullscreen reliably, and held mouse buttons count as held keys; Wayland keeps the fractional part of raw mouse motion
+SurrealWidgets/**
+
+[0010-engine-fixes.patch] flipendo: fixes to SurrealEngine bugs (any game): VM (and HP2's bytecode tokens), properties, ini files (UTF-16 and Windows-1252 localization files), packages (Unicode strings), UTF-16 strings and file names that differ in case on Linux, GetLanguage, fonts (character remap, text drawn by code point, runtime-made fonts), crash reports, music streaming and following the default audio device (and an optional linear sound falloff, off unless a game asks), BSP regions, travel of fixed arrays and struct properties
+SurrealEngine/VM/**
+SurrealEngine/Packages/Core/**
+SurrealEngine/Package/IniFile.*
+SurrealEngine/Package/Package.*
+SurrealEngine/Package/PackageStream.*
+SurrealEngine/Package/PackageWriter.*
+SurrealEngine/Package/ObjectStream.h
+SurrealEngine/Native/NObject.cpp
+SurrealEngine/UI/**
+SurrealEngine/ObjectTravelInfo.*
+SurrealEngine/Audio/**
+SurrealEngine/Utils/UTF16.cpp
+SurrealEngine/Utils/File.*
+SurrealEngine/Packages/Engine/Resources/UFont.*
+SurrealEngine/Packages/Engine/Resources/Level/UModel.cpp
+
+[0100-knowwonder-core.patch] flipendo: build (src/knowwonder/, src/hp1/), natives, engine loop (input and KnowWonder's mouse axis scale, console, saves, view), missing data messages
+CMakeLists.txt
+SurrealEngine/Package/PackageManager.*
+SurrealEngine/Engine.*
+SurrealEngine/Native/**
+SurrealEngine/Packages/Extension/Windows/UWindow.cpp
+SurrealEngine/Packages/Extension/Windows/TabGroup/URootWindow.cpp
+
+[0110-knowwonder-physics.patch] flipendo: KnowWonder physics, pawn movement and collision; mouse settings missing from the user ini keep the class defaults
+SurrealEngine/Collision/**
+SurrealEngine/Packages/Engine/Actors/UActor_Phys*
+SurrealEngine/Packages/Engine/Actors/Pawn/**
+SurrealEngine/Packages/Engine/Actors/UActor_Touch.cpp
+SurrealEngine/Packages/Engine/Actors/UActor_Base.cpp
+
+[0120-knowwonder-actors.patch] flipendo: KnowWonder actor tick, native actors (ParticleFX, Wind), animation
+SurrealEngine/Packages/Engine/Actors/UActor.cpp
+SurrealEngine/Packages/Engine/Actors/UActor.h
+SurrealEngine/Packages/Engine/Actors/UActor_Animation.cpp
+SurrealEngine/Packages/Engine/Resources/Mesh/**
+
+[0130-knowwonder-render.patch] flipendo: KnowWonder rendering (FOV, skeletal meshes, particles, translucency, vertex alpha, actor shadows, textures; loading screen; menu canvas, coronas); BSP surfaces take the zone on the camera's side and sprites are drawn right side up (any game)
+SurrealEngine/Render/**
+SurrealEngine/Light/**
+SurrealEngine/RenderDevice/**
+SurrealEngine/Packages/Engine/Actors/UActor_Render.cpp
+SurrealEngine/Packages/Engine/Resources/Textures/**
+
+[0140-knowwonder-audio.patch] flipendo: KnowWonder sound and music
+SurrealEngine/Packages/Engine/Subsystems/**
+
+[0200-hp2.patch] flipendo: Harry Potter 2: its sound objects' extra fields and XA sounds, no IpDrv package, actors' tick parents
+SurrealEngine/Packages/Engine/Resources/Level/ULevel.cpp
+SurrealEngine/Packages/Engine/Resources/USound.*
+SurrealEngine/PropertyOffsets.cpp

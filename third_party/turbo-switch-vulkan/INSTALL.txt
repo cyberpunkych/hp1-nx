@@ -1,0 +1,26 @@
+Turbo Switch Vulkan 2.0 (Turbo v10) — Standard Package (libvulkan.a)
+====================================================================
+
+[RU] Краткая инструкция по подключению (devkitA64)
+1. Скопируйте lib/libvulkan.a в каталог библиотек проекта или перед portlibs:
+   -Wl,--start-group -L<путь>/lib -lvulkan -lexpat -lzstd -lz -lnx -lstdc++ -lm -Wl,--end-group
+2. При ошибке линковки на elf_begin / elf_end (из nv_cubin.c.o) добавьте в сборку stubs/switch_elf_stubs.c.
+3. Заголовочные файлы Vulkan (<vulkan/vulkan.h>) совместимы с devkitPro / Mesa 26.2.3.
+4. Отладочные переключатели (включены по умолчанию, задаются до vkCreateInstance/vkCreateDevice):
+   - Env vars (=0 отключает):
+     NVK_SWITCH_FAST_MEM_ALLOC, NVK_SWITCH_FAST_FENCE_POLL, NVK_SWITCH_FAST_SUBMIT,
+     NVK_SWITCH_FAST_SYNC_LOCKLESS, NVK_SWITCH_FAST_BIND_PIPELINE, NVK_SWITCH_FAST_DESC_CBUF,
+     NVK_SWITCH_FAST_CBUF_XGROUP, NVK_SWITCH_FAST_DYN_HW, NVK_SWITCH_FAST_DYN_HW_V3,
+     NVK_SWITCH_FAST_CMD_RESET, NVK_SWITCH_FAST_BARRIERS, NVK_SWITCH_FAST_BARRIER_DIRECT,
+     NVK_SWITCH_FAST_ZCULL, NVK_SWITCH_FAST_PIPE_STATE, NVK_SWITCH_FAST_SHADER_FLUSH,
+     NVK_SWITCH_FAST_DRAW_PATH, NVK_SWITCH_FAST_ROOT_DESC, NVK_SWITCH_FAST_DESC_UPDATE,
+     NVK_SWITCH_FAST_DESC_POOL
+   - Weak C globals (=0 отключает):
+     extern int p2_nvk_fast_va_cache;
+     extern int p2_nvk_fast_compute;
+
+[EN] Quick Start (devkitA64)
+1. Place lib/libvulkan.a ahead of standard Switch portlibs and link in order:
+   -Wl,--start-group -L<path>/lib -lvulkan -lexpat -lzstd -lz -lnx -lstdc++ -lm -Wl,--end-group
+2. If linking complains about elf_begin / elf_end (from nv_cubin.c.o), compile stubs/switch_elf_stubs.c with your target.
+3. Disable any optimization individually for debugging via NVK_SWITCH_FAST_* env vars (=0) or weak globals p2_nvk_fast_va_cache=0 / p2_nvk_fast_compute=0 (see README.md / README.en.md).

@@ -1,0 +1,123 @@
+{
+  "project": "turbo-switch-vulkan",
+  "version": "2.0",
+  "target_hardware": "Nintendo Switch (NVIDIA Tegra X1 GM20B, Cortex-A57 aarch64)",
+  "mesa_version": "26.2.3",
+  "upstream_base_commit": "d4a00ea0ab3f59afb967cc5d779e4263d237bd77",
+  "variant": "Turbo v10 (non-diag)",
+  "hardware_tested": true,
+  "status": "CONFIRMED-ON-DEVICE",
+  "patches": [
+    {
+      "path": "patches/01-mesa-switch-base.patch",
+      "bytes": 130140,
+      "sha256": "5B64B31C9654DE7FE626D50679BB21498C47DB090940D2B0D900EC69B09E751E"
+    },
+    {
+      "path": "patches/02-mesa-26.2.3-turbo-switch-vulkan-v10.patch",
+      "bytes": 338613,
+      "sha256": "51BA0031673DCC8A6B23E79EF5B8C42179A73DBB42B6B1945F7416577C1AF0F7"
+    }
+  ],
+  "prebuilt_reference": {
+    "libvulkan_a_standard": {
+      "bytes": 123225474,
+      "sha256": "0490C8780D04253E03C2AF5CC14465680F60D9E2FAB00CCBBA3CBB2A92FC75A8"
+    },
+    "libvulkan_a_redirect_alloc": {
+      "bytes": 125302042,
+      "sha256": "B2AB5FB0D4F1DED720ECFBF9A2AFF8D0DC5DD4D1F0FE09AA9259F4B72AE41E0D"
+    },
+    "tested_nvk_bench_stock_nro": {
+      "bytes": 15124677,
+      "sha256": "CDADC22EF8F16B6BEDA6CD3C76FF2189D133E2CCB861870E9E2E3C78BEF59C3A"
+    },
+    "tested_nvk_bench_exp_nro": {
+      "bytes": 15173829,
+      "sha256": "644887564B0F2C680D85FB2B05BC247A94171D782657E7B6F77443C69181A4C6"
+    },
+    "nvk_build_id_override": "6e3bcc7a6594e38a3175f10a9495c499a9a53e06"
+  },
+  "host_verification": {
+    "runner": "tests/run_v10_tests.bat",
+    "result": "ALL_V1_V3_V4_V5_V6_V7_V8_V9_V10_HOST_TESTS_PASS",
+    "sanitizers": ["MSVC /O2", "MSVC /O2 /fsanitize=address"],
+    "diag_syntax_check": "DIAG_SYNTAX_OK (14 modified C units with -DP2_NVK_FAST_MEM_ALLOC=1 -DP2_NVK_DIAG_STATS=1)",
+    "patch_apply_check": "GIT_APPLY_CHECK_OK (42/42 files byte-identical)"
+  },
+  "hardware_benchmark_same_clock_stock_vs_v10": {
+    "source": "nvk_bench_stock.nro vs nvk_bench_exp.nro on Nintendo Switch (Tegra X1 GM20B, title takeover, op_mode=0, cpu=1020MHz gpu=307.2MHz emc=2133MHz)",
+    "clocks_match_before": true,
+    "clocks_match_after": true,
+    "has_p2_nvk_opt_v10": true,
+    "abba_crc_equal": true,
+    "stock_checksum_ok": "25/25",
+    "exp_checksum_ok": "91/91",
+    "cross_crc_mismatches": 0,
+    "nvk_set4_differences": 0,
+    "nvk_sw_set4_fast_differences": 0,
+    "nvk_sw_set4_fast_validated": 329,
+    "memory_stock": { "nvk_alloc_calls": 120, "nvk_free_calls": 70967 },
+    "memory_exp": { "nvk_alloc_calls": 93, "nvk_free_calls": 104714 },
+    "cross_binary_stock_vs_exp_on": {
+      "fence_poll_ready_x2048_us": { "stock": 21882.86, "exp": 118.70, "speedup": 184.35 },
+      "fence_poll_pending_ns": { "stock": 25148.93, "exp": 484.21, "speedup": 51.94 },
+      "submit_small_32x8_us": { "stock": 551.77, "exp": 45.31, "speedup": 12.18 },
+      "dispatch_static_x1024_us": { "stock": 997.10, "exp": 152.60, "speedup": 6.53 },
+      "submit_pipelined_8x64_us": { "stock": 154.95, "exp": 33.75, "speedup": 4.59 },
+      "draw_vi_cb_churn_us": { "stock": 963.39, "exp": 249.58, "speedup": 3.86 },
+      "draw_pipe_churn_us": { "stock": 1316.82, "exp": 593.80, "speedup": 2.22 },
+      "dispatch_churn_x1024_us": { "stock": 1066.40, "exp": 516.40, "speedup": 2.07 },
+      "desc_update_x512_us": { "stock": 191.35, "exp": 94.17, "speedup": 2.03 },
+      "draw_vb_ib_churn_us": { "stock": 134.90, "exp": 78.49, "speedup": 1.72 },
+      "draw_churn_merged_us": { "stock": 2132.86, "exp": 1294.27, "speedup": 1.65 },
+      "va_image_churn_x256_us": { "stock": 29821.70, "exp": 18693.50, "speedup": 1.60 },
+      "draw_pipe256_us": { "stock": 2537.50, "exp": 1592.97, "speedup": 1.59 },
+      "draw_churn_split_us": { "stock": 2006.88, "exp": 1272.08, "speedup": 1.58 },
+      "draw_pushconst_churn_us": { "stock": 182.66, "exp": 123.33, "speedup": 1.48 },
+      "draw_static_us": { "stock": 153.18, "exp": 111.72, "speedup": 1.37 },
+      "tex_upload_churn_total_us": { "stock": 4156.30, "exp": 3256.98, "speedup": 1.28 },
+      "tex_upload_churn_cpu_only_us": { "stock": 2491.35, "exp": 1585.47, "speedup": 1.57 },
+      "barrier_direct_x512_us": { "stock": 118.65, "exp": 100.31, "speedup": 1.18 },
+      "copy_resolve_x8_1mb_us": { "stock": 209.32, "exp": 186.09, "speedup": 1.12 },
+      "shader_compile_cold_x4_us": { "stock": 28225.26, "exp": 26774.58, "speedup": 1.05 },
+      "gpu_shader_throughput_x256_ts_us": { "stock": 8924.42, "exp": 8907.04, "speedup": 1.00 },
+      "cmd_reset_x256_us": { "stock": 2742.76, "exp": 2893.85, "speedup": 0.95, "note": "Shadow state reset overhead (+0.59 us/reset); intra-exp ABBA fast_cmd_reset improves 3003.20 -> 2885.05 us (1.04x)" }
+    },
+    "intra_exp_abba_mean_us": {
+      "fence_poll_ready": { "off_mean": 21904.35, "on_mean": 118.15, "speedup": 185.39 },
+      "fence_poll_pending_ns": { "off_mean": 24492.19, "on_mean": 461.42, "speedup": 53.08 },
+      "submit_small_32x8": { "off_mean": 590.39, "on_mean": 45.34, "speedup": 13.02 },
+      "dispatch_static": { "off_mean": 986.07, "on_mean": 152.71, "speedup": 6.46 },
+      "submit_pipelined_8x64": { "off_mean": 162.40, "on_mean": 33.70, "speedup": 4.82 },
+      "draw_pipe_churn": { "off_mean": 1397.06, "on_mean": 595.31, "speedup": 2.35 },
+      "draw_static": { "off_mean": 261.82, "on_mean": 112.63, "speedup": 2.32 },
+      "desc_update_x512": { "off_mean": 209.58, "on_mean": 94.63, "speedup": 2.21 },
+      "dispatch_churn": { "off_mean": 1064.35, "on_mean": 515.88, "speedup": 2.06 },
+      "draw_churn_merged": { "off_mean": 2140.39, "on_mean": 1290.49, "speedup": 1.66 },
+      "draw_pipe256": { "off_mean": 2630.70, "on_mean": 1599.97, "speedup": 1.64 },
+      "draw_churn_split": { "off_mean": 1969.58, "on_mean": 1267.11, "speedup": 1.55 },
+      "va_image_churn": { "off_mean": 28429.87, "on_mean": 18633.99, "speedup": 1.53 },
+      "tex_upload_churn_total": { "off_mean": 4237.18, "on_mean": 3193.54, "speedup": 1.33 },
+      "tex_upload_churn_cpu_only": { "off_mean": 2565.93, "on_mean": 1510.37, "speedup": 1.70 }
+    }
+  },
+  "multi_game_verification_1020mhz_v10": {
+    "clocks": "cpu=1020MHz gpu=537MHz emc=1600MHz",
+    "prototype2": { "crashes": 0, "nvk_samples": "23 / 334 (6.9%)", "gpu_active_med_ms": 21.9, "session_fps": 18.53 },
+    "prototype1": { "crashes": 0, "nvk_samples": "16 / 344 (4.7%)", "gpu_active_med_ms": 23.2, "session_fps": 18.76, "process_mem_mib": 3281.1 },
+    "mercenaries2": { "crashes": 0, "note_crash_run_032": "Pre-existing guest PPC null+0x18 dereference (sub_825956F8+0x44, not Vulkan); run_033 clean", "nvk_samples_est": 36, "material_cache_payload_bytes": 134192448, "material_cache_budget_bytes": 134217728 }
+  },
+  "prior_oc_benchmark_v9_1785mhz": {
+    "source": "nvk_bench_exp.nro Turbo v9 on Nintendo Switch (cpu=1785MHz gpu=768MHz emc=2133MHz)",
+    "abba_crc_equal": true,
+    "results_abba_mean_us": {
+      "fence_poll_ready": { "off_mean": 22102.14, "on_mean": 101.30, "speedup": 218.18 },
+      "submit_small_32x8": { "off_mean": 578.75, "on_mean": 47.95, "speedup": 12.07 },
+      "dispatch_static_x1024": { "off_mean": 971.38, "on_mean": 151.56, "speedup": 6.41 },
+      "draw_static": { "off_mean": 273.93, "on_mean": 112.83, "speedup": 2.43 },
+      "draw_pipe_churn": { "off_mean": 1394.03, "on_mean": 700.94, "speedup": 1.99 },
+      "va_image_churn_x256": { "off_mean": 28186.43, "on_mean": 18662.32, "speedup": 1.51 }
+    }
+  }
+}
