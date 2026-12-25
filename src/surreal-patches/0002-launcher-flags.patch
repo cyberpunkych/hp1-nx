@@ -137,7 +137,7 @@ index 3b059e5c..e54b58f8 100644
  	return 0;
  }
 diff --git a/SurrealEngine/LauncherSettings.cpp b/SurrealEngine/LauncherSettings.cpp
-index eb422f5d..90180ba6 100644
+index eb422f5d..3def93b1 100644
 --- a/SurrealEngine/LauncherSettings.cpp
 +++ b/SurrealEngine/LauncherSettings.cpp
 @@ -3,10 +3,23 @@
@@ -164,26 +164,80 @@ index eb422f5d..90180ba6 100644
  	return settings;
  }
  
-@@ -70,6 +83,16 @@ LauncherSettings::LauncherSettings()
+@@ -17,9 +30,18 @@ static std::string GetSettingsFilename()
+ 
+ LauncherSettings::LauncherSettings()
+ {
++	bool loadedSettings = false;
+ 	try
+ 	{
+-		JsonValue settings = JsonValue::parse(File::read_all_text(GetSettingsFilename()));
++		std::string text = File::read_all_text(GetSettingsFilename());
++		if (text.size() >= 3 &&
++			static_cast<unsigned char>(text[0]) == 0xEF &&
++			static_cast<unsigned char>(text[1]) == 0xBB &&
++			static_cast<unsigned char>(text[2]) == 0xBF)
++		{
++			text.erase(0, 3);
++		}
++		JsonValue settings = JsonValue::parse(text);
+ 
+ 		std::string rendevtype = settings["RenderDevice"]["Type"].to_string();
+ 		if (rendevtype == "Vulkan")
+@@ -66,10 +88,32 @@ LauncherSettings::LauncherSettings()
+ 			Games.SearchList.push_back(jsonItem.to_string());
+ 		}
+ 		Games.LastSelected = settings["Games"]["LastSelected"].to_int();
++
++		const JsonValue& showFps = settings.prop("ShowFpsCounter");
++		if (showFps.is_boolean())
++			ShowFpsCounter = showFps.to_boolean();
++		loadedSettings = true;
+ 	}
  	catch (...)
  	{
  	}
 +
 +#if defined(FLIPENDO_SWITCH2)
++	bool settingsFileExists = fs::exists(GetSettingsFilename());
++	bool saveSettings = false;
 +	if (Games.SearchList.empty())
 +	{
 +		Games.SearchList.push_back("sdmc:/switch/flipendo/games/HP");
 +		if (Games.LastSelected < 0)
 +			Games.LastSelected = 0;
-+		Save();
++		if (loadedSettings || !settingsFileExists)
++			saveSettings = true;
 +	}
++	if (!settingsFileExists)
++		saveSettings = true;
++	if (saveSettings)
++		Save();
 +#endif
  }
  
  void LauncherSettings::Save()
-@@ -127,4 +150,5 @@ void LauncherSettings::Save()
+@@ -123,8 +167,10 @@ void LauncherSettings::Save()
+ 	JsonValue settings = JsonValue::object();
+ 	settings["RenderDevice"] = std::move(rendev);
+ 	settings["Games"] = std::move(games);
++	settings["ShowFpsCounter"] = JsonValue::boolean(ShowFpsCounter);
+ 
  	const std::string filename = GetSettingsFilename();
  	Directory::create(fs::path(filename).parent_path().string());
  	File::write_all_text(filename, settings.to_json(true));
 +	SwitchStartupLog("OK settings-save %s", filename.c_str());
  }
+diff --git a/SurrealEngine/LauncherSettings.h b/SurrealEngine/LauncherSettings.h
+index db77750f..71ac2f24 100644
+--- a/SurrealEngine/LauncherSettings.h
++++ b/SurrealEngine/LauncherSettings.h
+@@ -55,6 +55,8 @@ public:
+ 		int LastSelected = -1;
+ 	} Games;
+ 
++	bool ShowFpsCounter = false;
++
+ private:
+ 	LauncherSettings();
+ };

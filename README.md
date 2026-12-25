@@ -14,13 +14,13 @@ A GitHub release for this port contains only:
 
 | File | Purpose |
 | --- | --- |
-| `Flipendo-Switch.nro` | Playable homebrew binary. SHA-256 `e0fa25a49d389e282a91eee06100f1fd065e7c61a1b15ef47e6c623394bf6f98` (31321391 bytes). Romfs inside the NRO holds original SurrealEngine UI resources (`SurrealEngine.pk3` and Noto fonts) and the copyright splash, not game data. |
+| `Flipendo-Switch.nro` | Playable homebrew binary. SHA-256 `50a6915aa93a4289cc4604c1dd71a6cd7963823617bcc441bff0861b65e36237` (31321391 bytes). Romfs inside the NRO holds original SurrealEngine UI resources (`SurrealEngine.pk3` and Noto fonts) and the copyright splash, not game data. |
 | `SHA256SUMS` | Checksum of that NRO. |
 | `README.md` | These instructions. |
 
 Do not attach maps, packages, music, textures, movies, `HP.exe`, or a dumped game folder.
 
-This NRO keeps the full HP1 dialogue clip through the last MPEG frame. Map load decodes and uploads the level's ambient sounds, so the first camera entry into an ambient radius does not stall the game thread. Logs stay off unless `Settings.json` sets `"SwitchLog": true`. On launch it shows an English copyright splash that names cyberpunkych and https://github.com/cyberpunkych/hp1-nx. The splash stays until A is pressed and shows the prompt `Press A to continue`. That A starts the selected game. The homebrew icon is an original drawing of glasses, a lightning mark, a red stone, and an open book. Neither image uses purchased game art.
+This NRO keeps the full HP1 dialogue clip through the last MPEG frame. Map load decodes and uploads the level's ambient sounds, so the first camera entry into an ambient radius does not stall the game thread. Logs stay off unless `Settings.json` sets `"SwitchLog": true`. The FPS counter and FPS graph stay hidden unless `Settings.json` sets `"ShowFpsCounter": true`. On launch it shows an English copyright splash that names cyberpunkych and https://github.com/cyberpunkych/hp1-nx. The splash stays until A is pressed and shows the prompt `Press A to continue`. That A starts the selected game. The homebrew icon is an original drawing of glasses, a lightning mark, a red stone, and an open book. Neither image uses purchased game art.
 
 The copyright splash source is `tools/switch/release-art/copyright-splash.bmp`. The NRO icon source is `tools/switch2/release-art/nro-icon.jpg`.
 
@@ -77,13 +77,18 @@ A working example is in [`tools/switch/Settings.json.example`](tools/switch/Sett
     "Type": "Vulkan",
     "UseDebugLayer": false,
     "UseVSync": true
-  }
+  },
+  "ShowFpsCounter": false
 }
 ```
+
+If `Settings.json` is missing, the NRO creates it with `"ShowFpsCounter": false` and the default `SearchList`. The FPS counter and FPS graph stay hidden unless that field is `true`. A missing field is treated as `false`. A UTF-8 BOM on `Settings.json` is accepted, and `"ShowFpsCounter": true` is kept across launches.
 
 Saves are written under `sdmc:/switch/flipendo-nx/games/HP/Save/`.
 
 Log files stay off unless `Settings.json` has `"SwitchLog": true`. A missing `SwitchLog` field is treated as off. With the default, the NRO writes no `startup.log` and no `SE-Log-LastRun.txt`.
+
+The FPS counter and FPS graph stay hidden by default. Set `"ShowFpsCounter": true` in `Settings.json` to show both. That value stays true after the next launch.
 
 ## Run the NRO on the original Switch
 
@@ -96,7 +101,7 @@ Log files stay off unless `Settings.json` has `"SwitchLog": true`. A missing `Sw
 
 ```sh
 sha256sum Flipendo-Switch.nro
-# e0fa25a49d389e282a91eee06100f1fd065e7c61a1b15ef47e6c623394bf6f98
+# 50a6915aa93a4289cc4604c1dd71a6cd7963823617bcc441bff0861b65e36237
 ```
 
 Controls used on this port:
@@ -110,6 +115,8 @@ Controls used on this port:
 | B or Plus | Escape |
 | L | Hold to run the game 2.5 times as fast |
 | Touch screen | Move the cursor and hold click |
+
+The FPS counter and FPS graph stay hidden by default. Set `"ShowFpsCounter": true` in `Settings.json` to show both. That value stays true after the next launch.
 
 ## Build
 

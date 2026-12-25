@@ -1940,9 +1940,11 @@ hook(
 if 'settings["SwitchLog"]' not in text:
     old = '''	settings["RenderDevice"] = std::move(rendev);
 	settings["Games"] = std::move(games);
+	settings["ShowFpsCounter"] = JsonValue::boolean(ShowFpsCounter);
 '''
     new = '''	settings["RenderDevice"] = std::move(rendev);
 	settings["Games"] = std::move(games);
+	settings["ShowFpsCounter"] = JsonValue::boolean(ShowFpsCounter);
 	if (SwitchStartupLoggingEnabled())
 		settings["SwitchLog"] = JsonValue::boolean(true);
 '''

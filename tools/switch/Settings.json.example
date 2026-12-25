@@ -15,5 +15,6 @@
     "Type": "Vulkan",
     "UseDebugLayer": false,
     "UseVSync": true
-  }
+  },
+  "ShowFpsCounter": false
 }
