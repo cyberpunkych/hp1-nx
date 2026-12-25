@@ -16,6 +16,10 @@ namespace
 	{
 		double tick = 0;
 		double audio = 0;
+		double mount = 0;
+		double coll = 0;
+		double anim = 0;
+		double draw = 0;
 		double walk = 0;
 		double skyWalk = 0;
 		double skyDraw = 0;
@@ -43,6 +47,11 @@ namespace
 	int g_height = 0;
 	int g_samples = 0;
 	int g_vsync = 0;
+	char g_playerState[32] = "-";
+	Sample g_stall;
+	double g_stallFrameMs = 0;
+	char g_stallState[32] = "-";
+	bool g_stallPending = false;
 
 	double NowMs()
 	{
@@ -54,6 +63,10 @@ namespace
 	{
 		dst.tick += src.tick;
 		dst.audio += src.audio;
+		dst.mount += src.mount;
+		dst.coll += src.coll;
+		dst.anim += src.anim;
+		dst.draw += src.draw;
 		dst.walk += src.walk;
 		dst.skyWalk += src.skyWalk;
 		dst.skyDraw += src.skyDraw;
@@ -103,6 +116,28 @@ void Switch1TimingNoteTargets(int width, int height, int samples, int vsync)
 
 void Switch1TimingTick(double ms) { g_cur.tick += ms; }
 void Switch1TimingAudio(double ms) { g_cur.audio += ms; }
+void Switch1TimingMount(double ms) { g_cur.mount += ms; }
+void Switch1TimingCollision(double ms) { g_cur.coll += ms; }
+void Switch1TimingAnimation(double ms) { g_cur.anim += ms; }
+void Switch1TimingDraw(double ms)
+{
+	g_cur.draw += ms;
+	if (g_stallPending)
+		g_stall.draw = ms;
+}
+
+void Switch1TimingNotePlayer(const char* state)
+{
+	std::strncpy(g_playerState, (state && state[0]) ? state : "-", sizeof(g_playerState) - 1);
+	g_playerState[sizeof(g_playerState) - 1] = 0;
+}
+
+static bool MountStateName(const char* state)
+{
+	return std::strcmp(state, "FallingMount") == 0
+		|| std::strcmp(state, "Mounting") == 0
+		|| std::strcmp(state, "MountFinish") == 0;
+}
 
 void Switch1TimingProcess(int portalDepth, double ms, int surfs, int clipSurfs, int clipTris)
 {
@@ -148,6 +183,12 @@ void Switch1TimingFrameEnd(const char* mapName)
 		frameMs = std::chrono::duration<double, std::milli>(now - g_lastFrame).count();
 	g_lastFrame = now;
 
+	g_stall = g_cur;
+	g_stallFrameMs = frameMs;
+	std::strncpy(g_stallState, g_playerState, sizeof(g_stallState) - 1);
+	g_stallState[sizeof(g_stallState) - 1] = 0;
+	g_stallPending = true;
+
 	Add(g_sum, g_cur);
 	g_sum.surfs = g_cur.surfs;
 	g_sum.clipSurfs = g_cur.clipSurfs;
@@ -185,6 +226,22 @@ void Switch1TimingFrameEnd(const char* mapName)
 	g_frames = 0;
 	g_lastLog = now;
 	(void)NowMs;
+}
+
+void Switch1TimingWriteStall()
+{
+	if (!g_stallPending)
+		return;
+	g_stallPending = false;
+	// The once-a-second split keeps only the last frame of the window, so a
+	// ledge stall in the middle of the second never appears there. Write the
+	// stall frame itself, and the mount frames around it, when SwitchLog is on.
+	// SwitchStartupLog returns immediately when SwitchLog is not true.
+	if (g_stallFrameMs < 80.0 && !MountStateName(g_stallState))
+		return;
+	SwitchStartupLog("stall frame=%.1f tick=%.1f mount=%.1f coll=%.1f anim=%.1f audio=%.1f draw=%.1f present=%.1f fence=%.1f state=%s",
+		g_stallFrameMs, g_stall.tick, g_stall.mount, g_stall.coll, g_stall.anim, g_stall.audio, g_stall.draw,
+		g_stall.acquire + g_stall.present, g_stall.fence, g_stallState);
 }
 
 #endif

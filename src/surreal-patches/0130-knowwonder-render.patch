@@ -755,7 +755,7 @@ index f3fcef6d..a6e4e74e 100644
  }
  
  void RenderSubsystem::DrawEditorViewport()
-@@ -151,4 +179,198 @@ void RenderSubsystem::OnMapLoaded()
+@@ -151,4 +179,219 @@ void RenderSubsystem::OnMapLoaded()
  {
  	Device->Flush(true);
  	engine->Level->Light.OnMapLoaded();
@@ -927,8 +927,10 @@ index f3fcef6d..a6e4e74e 100644
 +			}
 +		}
 +		// spellFlip.PlayIncantateSound picks a Har_inc line from HPSounds. Those clips are
-+		// otherwise opened and decoded on the cast frame. HPSounds also holds hundreds of
-+		// other sounds, so only the incantation group is decoded here.
++		// otherwise opened and decoded on the cast frame. Harry.Mounting and FallingMount
++		// play Har_Emotes pull-up and landing clips, which are otherwise decoded and uploaded
++		// on the grab frame. HPSounds also holds hundreds of other sounds, so only these
++		// two groups are decoded here.
 +		try
 +		{
 +			Package* hpSounds = engine->packages->GetPackage("HPSounds");
@@ -937,7 +939,9 @@ index f3fcef6d..a6e4e74e 100644
 +				hpSounds->LoadAll();
 +				for (USound* sound : hpSounds->GetAllObjects<USound>())
 +				{
-+					if (!sound || !sound->Outer() || sound->Outer()->Name != "Har_inc")
++					if (!sound || !sound->Outer())
++						continue;
++					if (sound->Outer()->Name != "Har_inc" && sound->Outer()->Name != "Har_Emotes")
 +						continue;
 +					sound->LoadNow();
 +					sound->CheckSoundSamples();
@@ -946,6 +950,23 @@ index f3fcef6d..a6e4e74e 100644
 +		}
 +		catch (...)
 +		{
++		}
++	}
++
++	// Ambient actors reference imported sound packages such as Hub2_sfx. Those clips are
++	// not in the level package, so StartAmbience otherwise decodes and uploads them on the
++	// first frame the camera enters the radius. On Lev2_fire1 that frame is the ledge grab.
++	if (engine->Level)
++	{
++		for (UActor* actor : engine->Level->Actors)
++		{
++			if (!actor)
++				continue;
++			USound* sound = actor->AmbientSound();
++			if (!sound)
++				continue;
++			sound->LoadNow();
++			sound->CheckSoundSamples();
 +		}
 +	}
 +

@@ -1366,8 +1366,9 @@ static void LogWriterMain()
 			return;
 		try
 		{
-			// Leave the writer joinable. This libnx pthread_detach always returns ENOSYS (88).
+			// Stay joinable. libnx pthread_detach ignores the thread and always returns 88.
 			g_writer = std::thread(LogWriterMain);
+			SwitchStartupLog("OK defer-flush writer");
 		}
 		catch (const std::system_error& e)
 		{
@@ -1428,8 +1429,9 @@ else:
 			return;
 		try
 		{
-			// Leave the writer joinable. This libnx pthread_detach always returns ENOSYS (88).
+			// Stay joinable. libnx pthread_detach ignores the thread and always returns 88.
 			g_writer = std::thread(LogWriterMain);
+			SwitchStartupLog("OK defer-flush writer");
 		}
 		catch (const std::system_error& e)
 		{
@@ -1445,21 +1447,36 @@ else:
 	}
 }'''
     text = p.read_text()
-    if "pthread_detach always returns ENOSYS" in text:
+    if "OK defer-flush writer" in text and "g_writer.detach();" not in text:
         print(f"overlay already {p.relative_to(root)} play log")
     elif old_defer in text:
         p.write_text(text.replace(old_defer, new_defer, 1))
         print(f"overlay {p.relative_to(root)} defer flush catch")
     elif "g_writer.detach();" in text:
         text = text.replace("\t\t\tg_writer = std::thread(LogWriterMain);\n\t\t\tg_writer.detach();\n",
-                            "\t\t\t// Leave the writer joinable. This libnx pthread_detach always returns ENOSYS (88).\n\t\t\tg_writer = std::thread(LogWriterMain);\n",
+                            "\t\t\t// Stay joinable. libnx pthread_detach ignores the thread and always returns 88.\n\t\t\tg_writer = std::thread(LogWriterMain);\n\t\t\tSwitchStartupLog(\"OK defer-flush writer\");\n",
                             1)
         if "g_writer.detach();" in text:
             raise SystemExit(f"{p}: log writer still detaches")
         p.write_text(text)
         print(f"overlay {p.relative_to(root)} joinable log writer")
+    elif "g_writer = std::thread(LogWriterMain);" in text and "g_writer.detach();" not in text:
+        text = text.replace(
+            "\t\t\tg_writer = std::thread(LogWriterMain);\n",
+            "\t\t\tg_writer = std::thread(LogWriterMain);\n\t\t\tSwitchStartupLog(\"OK defer-flush writer\");\n",
+            1,
+        )
+        p.write_text(text)
+        print(f"overlay {p.relative_to(root)} joinable log writer")
     else:
         raise SystemExit(f"{p}: missing SwitchStartupDeferFlush")
+
+p = engine / "SurrealWidgets/src/window/switch/switch_startup_log.cpp"
+text = p.read_text()
+if "g_writer.detach();" in text:
+    raise SystemExit(f"{p}: log writer still detaches")
+if "OK defer-flush writer" not in text:
+    raise SystemExit(f"{p}: log writer start is not confirmed")
 
 # Join the play-log writer on shutdown. A joinable std::thread must not reach its destructor.
 p = engine / "SurrealWidgets/src/window/switch/switch_startup_log.cpp"
@@ -1745,6 +1762,181 @@ else:
 
 p = engine / "SurrealEngine/LauncherSettings.cpp"
 text = p.read_text()
+# Ledge-stall split. The once-a-second play log keeps only the last frame of
+# each second, so the frame after a hang present can last about a second and
+# never appear. These hooks record that frame when SwitchLog is true.
+hook(
+    engine / "SurrealEngine/Packages/Engine/Actors/UActor.cpp",
+    '#include "VM/Frame.h"\n',
+    '#include "VM/Frame.h"\n#if defined(FLIPENDO_SWITCH1)\n#include "switch1_frame_timing.h"\n#endif\n',
+    "switch1_frame_timing.h",
+)
+hook(
+    engine / "SurrealEngine/Packages/Engine/Actors/UActor.cpp",
+    """	if (engine->LaunchInfo.IsKnowWonder()) // HP1's ProcessState: the latent action is polled after the Tick event
+		PollLatentAction(elapsed);
+
+	if (StateFrame)
+	{
+		LatentRunState latentState = StateFrame->GetLatentState();
+		if (latentState == LatentRunState::Sleep)
+		{
+			// the time left lives in LatentFloat (saved with the actor); done once under half a tick
+			LatentFloat() -= elapsed;
+			if (LatentFloat() < elapsed * 0.5f)
+				StateFrame->SetLatentState(LatentRunState::Continue);
+		}
+		else if (latentState == LatentRunState::FinishInterpolation)
+		{
+			if (!bInterpolating())
+				StateFrame->SetLatentState(LatentRunState::Continue);
+		}
+
+		if (Role() >= ROLE_SimulatedProxy && StateFrame->GetLatentState() == LatentRunState::Continue)
+		{
+			StateFrame->Tick();
+		}
+	}
+""",
+    """#if defined(FLIPENDO_SWITCH1)
+	const bool switch1Player = engine->viewport && engine->viewport->Actor() == this;
+	const double switch1Mount0 = switch1Player ? Switch1TimingNow() : 0.0;
+#endif
+	if (engine->LaunchInfo.IsKnowWonder()) // HP1's ProcessState: the latent action is polled after the Tick event
+		PollLatentAction(elapsed);
+
+	if (StateFrame)
+	{
+		LatentRunState latentState = StateFrame->GetLatentState();
+		if (latentState == LatentRunState::Sleep)
+		{
+			// the time left lives in LatentFloat (saved with the actor); done once under half a tick
+			LatentFloat() -= elapsed;
+			if (LatentFloat() < elapsed * 0.5f)
+				StateFrame->SetLatentState(LatentRunState::Continue);
+		}
+		else if (latentState == LatentRunState::FinishInterpolation)
+		{
+			if (!bInterpolating())
+				StateFrame->SetLatentState(LatentRunState::Continue);
+		}
+
+		if (Role() >= ROLE_SimulatedProxy && StateFrame->GetLatentState() == LatentRunState::Continue)
+		{
+			StateFrame->Tick();
+		}
+	}
+#if defined(FLIPENDO_SWITCH1)
+	if (switch1Player)
+	{
+		Switch1TimingMount(Switch1TimingNow() - switch1Mount0);
+		Switch1TimingNotePlayer(GetStateName().ToString().c_str());
+	}
+#endif
+""",
+    "Switch1TimingMount",
+)
+hook(
+    engine / "SurrealEngine/Packages/Engine/Actors/UActor_Phys.cpp",
+    '#include "KW.h"\n',
+    '#include "KW.h"\n#if defined(FLIPENDO_SWITCH1)\n#include "switch1_frame_timing.h"\n#endif\n',
+    "switch1_frame_timing.h",
+)
+hook(
+    engine / "SurrealEngine/Packages/Engine/Actors/UActor_Phys.cpp",
+    """void UActor::TickPhysics(float elapsed)
+{
+	// KnowWonder's own physics (src/knowwonder/KWPhysics.cpp): one step with the whole frame time
+	if (engine->LaunchInfo.IsKnowWonder() && KW::UseKWPhysics())
+	{
+		KW::PhysicsTick(this, elapsed);
+		return;
+	}
+""",
+    """void UActor::TickPhysics(float elapsed)
+{
+#if defined(FLIPENDO_SWITCH1)
+	const double switch1Coll0 = Switch1TimingNow();
+#endif
+	// KnowWonder's own physics (src/knowwonder/KWPhysics.cpp): one step with the whole frame time
+	if (engine->LaunchInfo.IsKnowWonder() && KW::UseKWPhysics())
+	{
+		KW::PhysicsTick(this, elapsed);
+#if defined(FLIPENDO_SWITCH1)
+		Switch1TimingCollision(Switch1TimingNow() - switch1Coll0);
+#endif
+		return;
+	}
+""",
+    "Switch1TimingCollision",
+)
+hook(
+    engine / "SurrealEngine/Packages/Engine/Actors/UActor_Animation.cpp",
+    '#include "KW.h"\n',
+    '#include "KW.h"\n#if defined(FLIPENDO_SWITCH1)\n#include "switch1_frame_timing.h"\n#endif\n',
+    "switch1_frame_timing.h",
+)
+hook(
+    engine / "SurrealEngine/Packages/Engine/Actors/UActor_Animation.cpp",
+    """void UActor::TickAnimation(float elapsed)
+{
+	if (engine->LaunchInfo.IsKnowWonder()) // HP1 anim channels/tweening (src/knowwonder/Anim)
+	{
+		KW::TickAnimation(this, elapsed);
+		return;
+	}
+""",
+    """void UActor::TickAnimation(float elapsed)
+{
+#if defined(FLIPENDO_SWITCH1)
+	const double switch1Anim0 = Switch1TimingNow();
+#endif
+	if (engine->LaunchInfo.IsKnowWonder()) // HP1 anim channels/tweening (src/knowwonder/Anim)
+	{
+		KW::TickAnimation(this, elapsed);
+#if defined(FLIPENDO_SWITCH1)
+		Switch1TimingAnimation(Switch1TimingNow() - switch1Anim0);
+#endif
+		return;
+	}
+""",
+    "Switch1TimingAnimation",
+)
+hook(
+    engine / "SurrealEngine/Engine.cpp",
+    "\t\trender->DrawGame(levelElapsed);\n",
+    """#if defined(FLIPENDO_SWITCH1)
+		const double switch1Draw0 = Switch1TimingNow();
+#endif
+		render->DrawGame(levelElapsed);
+#if defined(FLIPENDO_SWITCH1)
+		Switch1TimingDraw(Switch1TimingNow() - switch1Draw0);
+		Switch1TimingWriteStall();
+#endif
+""",
+    "Switch1TimingDraw",
+)
+hook(
+    engine / "SurrealEngine/Render/RenderSubsystem.cpp",
+    """#if defined(FLIPENDO_SWITCH1)
+	const char* switch1Map = "-";
+	if (engine->Level && engine->Level->package)
+		switch1Map = engine->Level->package->GetPackageName().ToString().c_str();
+	Switch1TimingFrameEnd(switch1Map);
+#endif
+""",
+    """#if defined(FLIPENDO_SWITCH1)
+	const char* switch1Map = "-";
+	if (engine->Level && engine->Level->package)
+		switch1Map = engine->Level->package->GetPackageName().ToString().c_str();
+	if (engine->viewport && engine->viewport->Actor())
+		Switch1TimingNotePlayer(engine->viewport->Actor()->GetStateName().ToString().c_str());
+	Switch1TimingFrameEnd(switch1Map);
+#endif
+""",
+    "Switch1TimingNotePlayer",
+)
+
 if 'settings["SwitchLog"]' not in text:
     old = '''	settings["RenderDevice"] = std::move(rendev);
 	settings["Games"] = std::move(games);

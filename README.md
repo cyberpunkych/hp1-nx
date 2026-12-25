@@ -14,13 +14,13 @@ A GitHub release for this port contains only:
 
 | File | Purpose |
 | --- | --- |
-| `Flipendo-Switch.nro` | Playable homebrew binary. SHA-256 `717e80f1be08de2394ae7460e6a355674cbbfc0c395a03583bdcea5e2eda9cdf` (31317295 bytes). Romfs inside the NRO holds original SurrealEngine UI resources (`SurrealEngine.pk3` and Noto fonts) and the copyright splash, not game data. |
+| `Flipendo-Switch.nro` | Playable homebrew binary. SHA-256 `e0fa25a49d389e282a91eee06100f1fd065e7c61a1b15ef47e6c623394bf6f98` (31321391 bytes). Romfs inside the NRO holds original SurrealEngine UI resources (`SurrealEngine.pk3` and Noto fonts) and the copyright splash, not game data. |
 | `SHA256SUMS` | Checksum of that NRO. |
 | `README.md` | These instructions. |
 
 Do not attach maps, packages, music, textures, movies, `HP.exe`, or a dumped game folder.
 
-This NRO keeps the full HP1 dialogue clip through the last MPEG frame. Logs stay off unless `Settings.json` sets `"SwitchLog": true`. On launch it shows an English copyright splash that names cyberpunkych and https://github.com/cyberpunkych/hp1-nx. The splash stays until A is pressed and shows the prompt `Press A to continue`. That A starts the selected game. The homebrew icon is an original drawing of glasses, a lightning mark, a red stone, and an open book. Neither image uses purchased game art.
+This NRO keeps the full HP1 dialogue clip through the last MPEG frame. Map load decodes and uploads the level's ambient sounds, so the first camera entry into an ambient radius does not stall the game thread. Logs stay off unless `Settings.json` sets `"SwitchLog": true`. On launch it shows an English copyright splash that names cyberpunkych and https://github.com/cyberpunkych/hp1-nx. The splash stays until A is pressed and shows the prompt `Press A to continue`. That A starts the selected game. The homebrew icon is an original drawing of glasses, a lightning mark, a red stone, and an open book. Neither image uses purchased game art.
 
 The copyright splash source is `tools/switch/release-art/copyright-splash.bmp`. The NRO icon source is `tools/switch2/release-art/nro-icon.jpg`.
 
@@ -96,7 +96,7 @@ Log files stay off unless `Settings.json` has `"SwitchLog": true`. A missing `Sw
 
 ```sh
 sha256sum Flipendo-Switch.nro
-# 717e80f1be08de2394ae7460e6a355674cbbfc0c395a03583bdcea5e2eda9cdf
+# e0fa25a49d389e282a91eee06100f1fd065e7c61a1b15ef47e6c623394bf6f98
 ```
 
 Controls used on this port:
